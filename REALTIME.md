@@ -135,7 +135,7 @@ which `""` clears.
 | `llm_model` | string | LLM id: a text-generation model or a vision model (used for text only). A text model served by the NPU pipeline is refused at turn time with an `llm` error. Arbitrated |
 | `tts_model` | string | Text-to-speech model id. Arbitrated. `""` turns speech off for the session: no TTS model is chosen or loaded, and replies arrive as `text` events only. It stays off until a later `config` names a TTS model |
 | `tts_voice` | string | Voice name passed to the TTS model (for example `"af_nicole"` for Kokoro). The valid names depend on the model. Not set: the model's default voice |
-| `language` | string | Language code given to speech-to-text, and to the TTS text normaliser. Not set: no language is passed, and the STT model's own default applies. `""` is stored as an empty string, not as "unset" |
+| `language` | string | Language code given to speech-to-text, and to the TTS text normaliser. Not set: no language is passed, and the STT model's own default applies. `""` is stored as an empty string, not as "unset". Read like the HTTP routes' `language` (`pl-PL` is `pl`, `auto` or `""` means detect). *(since 0.9.2)* Each turn checks it against the session's current STT model's `languages` (`GET /v1/admin/models`), whichever of the two a `config` changed last; a code the model does not accept fails that turn with `error {stage: "asr"}` naming the model. The `config` event itself is not refused. An English-only (`.en`) model accepts `en` (and `auto`) and is given no language, as on the HTTP routes |
 | `system_prompt` | string | System prompt for every LLM turn. Replaces the previous one. `""` clears it |
 | `barge_in_phrase` | string | Stop phrase; see [Barge-in phrase turn](#barge-in-phrase-turn). `""` clears it |
 | `embed_model` | string | Embedding model for retrieval. See [Embedding model](#embedding-model): it takes effect only if no embedding model is in use yet |
@@ -166,7 +166,12 @@ did not mention. The value requested for a slot is the value now stored in the s
 new field if one was sent, otherwise the model the previous resolution chose. The server, not
 the client, decides which model each slot gets:
 
-1. **The requested model is loaded:** it is granted (`source: "requested"`).
+1. **The requested model is loaded:** it is granted (`source: "requested"`). *(Since 0.9.2)* so
+   is a requested model that is already being loaded (by another session, an on-demand request
+   or an admin load): the session gets a `model_loading` `started` event and waits for that load
+   like one it started, unless the load is already past its `load_timeout_secs` (then resolution
+   goes on with the steps below). 0.9.1 could report such a model as `substituted` with `not_resident_no_headroom` and
+   the requested id itself, with no load notice, when there was no room for a second copy of it.
 2. **The requested model is known and can be loaded** without evicting a protected or busy
    model: it is granted (`"requested"`), and a background load starts.
 3. **Otherwise, or if nothing was requested for the slot:** the server picks an
@@ -701,8 +706,9 @@ such as "stop", matches when spoken on its own.
 
 One limit applies: the check runs only when this utterance's turn starts. A stop phrase spoken
 while a reply is playing is queued, and is acted on only after the current turn has ended, so it
-does not stop that reply. To stop the reply itself, send `cancel`. (Planned for 0.9.2: check
-utterances committed during a running turn at once, so the phrase interrupts the reply.)
+does not stop that reply. To stop the reply itself, send `cancel`. (Planned for a later
+release: check utterances committed during a running turn at once, so the phrase interrupts the
+reply.)
 
 ### Empty or short transcript
 

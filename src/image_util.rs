@@ -30,7 +30,7 @@ pub struct ImageLimits {
 }
 
 impl Default for ImageLimits {
-    /// The config defaults: 16 images, 64 MP in total.
+    /// The config defaults: 2 images, 64 MP in total.
     fn default() -> Self {
         Self {
             max_images: crate::model_manager::config::default_max_images_per_request(),

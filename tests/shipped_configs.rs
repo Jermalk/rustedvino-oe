@@ -83,6 +83,8 @@ fn template_covers_the_expected_settings() {
     for must in [
         "eviction_grace_secs",
         "npu_footprint_factor",
+        // 0.9.2 (owner's call): written out in every shipped / kit config.
+        "neutralize_special_tokens",
         "supervisor",
         "models",
     ] {

@@ -381,7 +381,8 @@ impl EngineLiveness {
             }
             std::mem::take(&mut *requests)
         };
-        let live: Vec<(TokenSender, String)> = taken
+        // The bare channel senders (a `WeakSender` upgrades to one): the verdict needs no more.
+        let live: Vec<(tokio::sync::mpsc::Sender<StreamEvent>, String)> = taken
             .into_iter()
             .filter_map(|r| {
                 r.tx.upgrade()

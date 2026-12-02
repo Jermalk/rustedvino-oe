@@ -52,6 +52,25 @@ fn template_rejected_message(reason: &str) -> String {
     format!("the model's chat template rejected the messages: {reason}")
 }
 
+/// The 400 `template_rejected` for a refusal found by the server's own render before any
+/// inference (r092-rcA D4: the vision dry run): the same body as a refusal `GenAI` reports,
+/// the reason cut to one line of at most 200 characters as there.
+pub(crate) fn template_rejected_response(reason: &str) -> Response {
+    let line = reason.lines().next().unwrap_or_default().trim();
+    let reason: String = line.chars().take(200).collect();
+    let reason = if reason.is_empty() {
+        "(no reason given)".to_owned()
+    } else {
+        reason
+    };
+    openai_error(
+        StatusCode::BAD_REQUEST,
+        template_rejected_message(&reason),
+        "invalid_request_error",
+        Some("template_rejected"),
+    )
+}
+
 /// The client text for [`InferenceErrorKind::DeviceMemory`] (both response shapes).
 const DEVICE_MEMORY_MESSAGE: &str = "the device has too little free memory for this model's KV \
      cache; the model is being reloaded. Retry in a few seconds, or unload another model";
@@ -406,9 +425,16 @@ pub(crate) fn sse_inference_error_event(
         InferenceErrorKind::DeviceMemory => {
             sse_error_frame(DEVICE_MEMORY_MESSAGE, "insufficient_memory")
         }
-        InferenceErrorKind::TemplateRejected(reason) => {
-            sse_error_frame(&template_rejected_message(&reason), "template_rejected")
-        }
+        InferenceErrorKind::TemplateRejected(reason) => sse_error_frame_typed(
+            &template_rejected_message(&reason),
+            "invalid_request_error",
+            "template_rejected",
+        ),
+        InferenceErrorKind::MissingUserMessage => sse_error_frame_typed(
+            MISSING_USER_MESSAGE,
+            "invalid_request_error",
+            "missing_user_message",
+        ),
         InferenceErrorKind::Opaque => sse_error_frame("inference failed", "mid_stream_error"),
     }
 }
@@ -434,10 +460,21 @@ pub(crate) fn sse_json_event<T: Serialize>(value: &T) -> axum::response::sse::Ev
 /// interpolated raw text). Typed serialization is the T3.1 guarantee — the
 /// message can be re-shaped freely without risking a malformed `data:` line.
 fn sse_error_frame(message: &str, code: &'static str) -> axum::response::sse::Event {
+    sse_error_frame_typed(message, "server_error", code)
+}
+
+/// [`sse_error_frame`] with the envelope's `type` given: `invalid_request_error` for a frame
+/// that reports a client error after the stream started (r092-rcA D4/D5: the request can only
+/// be refused once headers are out, e.g. after an on-demand load wait).
+fn sse_error_frame_typed(
+    message: &str,
+    err_type: &'static str,
+    code: &'static str,
+) -> axum::response::sse::Event {
     let body = ErrorEnvelope {
         error: ErrorDetail {
             message: message.to_owned(),
-            err_type: "server_error",
+            err_type,
             param: None,
             code: Some(code),
         },
@@ -494,6 +531,33 @@ pub(crate) fn device_admission_error_response(e: &crate::admission::AdmitError) 
 /// retry rather than fail over. A small constant — model JIT load is seconds.
 /// `Retry-After` for transient not-ready states (loading / evicting), seconds.
 pub(crate) const RETRY_AFTER_TRANSIENT: HeaderValue = HeaderValue::from_static("5");
+
+/// The `Retry-After` of an `InsufficientMemory` refusal, from its text: X3's seconds until the
+/// eviction-grace window ends, or (r092-nf) [`RETRY_AFTER_TRANSIENT`] for a refusal made only on
+/// live free system memory (memory held elsewhere can free up). `None` for every other memory
+/// refusal ("can never fit" and the rest), and (owner O2, review m3) for a refused KV resize
+/// that left the model unloaded (`resize_not_restored`, or the reload-refused "stays unloaded"
+/// text): retrying the resize then gets a `409`, so no `Retry-After` invites it.
+fn insufficient_memory_retry_after(msg: &str) -> Option<HeaderValue> {
+    if let Some(secs) = crate::model_manager::grace_retry_after_secs(msg) {
+        return Some(HeaderValue::from(secs));
+    }
+    let left_unloaded = msg.contains("resize_not_restored")
+        || msg.contains("was unloaded for the KV resize and stays unloaded");
+    (crate::model_manager::live_memory_refusal(msg) && !left_unloaded)
+        .then_some(RETRY_AFTER_TRANSIENT)
+}
+
+/// The admin routes' plain-text 503 for an `InsufficientMemory` refusal (`text` = the error's
+/// full text), with the `Retry-After` of [`insufficient_memory_retry_after`] when it has one.
+pub(crate) fn admin_insufficient_memory(text: String) -> Response {
+    let retry = insufficient_memory_retry_after(&text);
+    let mut resp = (StatusCode::SERVICE_UNAVAILABLE, text).into_response();
+    if let Some(v) = retry {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
 
 /// `Retry-After` while a supervised worker restarts after a GPU poisoning (G1, step 7): the first
 /// respawn's backoff (5 s) + worker start + a typical model reload (a fixed 30 s).
@@ -594,11 +658,7 @@ pub(crate) fn model_error_response(e: ModelError) -> Response {
         ),
         ModelError::FilesIncomplete(id, missing) => openai_error(
             StatusCode::NOT_FOUND,
-            format!(
-                "model '{id}' is missing required files: {} — re-run the model \
-                 conversion/export for this model",
-                missing.join(", ")
-            ),
+            crate::model_manager::files_incomplete_message(&id, &missing),
             "invalid_request_error",
             Some("model_not_found"),
         ),
@@ -636,12 +696,22 @@ pub(crate) fn model_error_response(e: ModelError) -> Response {
             "server_error",
             Some("server_stopping"),
         ),
-        ModelError::InsufficientMemory(msg) => openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            msg,
-            "server_error",
-            Some("insufficient_memory"),
-        ),
+        // X3: inside the victims' eviction-grace window the refusal resolves by waiting, so it
+        // says when (`Retry-After`); r092-nf: so does a refusal on live free system memory alone
+        // (`Retry-After: 5`). Every other memory refusal keeps no header.
+        ModelError::InsufficientMemory(msg) => {
+            let retry = insufficient_memory_retry_after(&msg);
+            let mut resp = openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                msg,
+                "server_error",
+                Some("insufficient_memory"),
+            );
+            if let Some(v) = retry {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            resp
+        }
         // D3: busy models are not evicted. `TargetBusy` (an admin eviction of a model with
         // work in flight) and `BlockedByBusy` (a load that would have to evict busy models)
         // both resolve when the work ends, so they advertise `Retry-After`. Neither is
@@ -849,6 +919,12 @@ pub(crate) fn inference_error_from_text(
             "invalid_request_error",
             Some("template_rejected"),
         ),
+        InferenceErrorKind::MissingUserMessage => openai_error(
+            StatusCode::BAD_REQUEST,
+            MISSING_USER_MESSAGE,
+            "invalid_request_error",
+            Some("missing_user_message"),
+        ),
         InferenceErrorKind::Opaque => openai_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "inference failed",
@@ -928,9 +1004,20 @@ enum InferenceErrorKind {
     /// the vision path; the text path already answers this with a 400 from its own renderer).
     /// Carries [`template_rejection_reason`]. A client error: 400 `template_rejected`.
     TemplateRejected(String),
+    /// `GenAI`'s vision pipeline found no `user` message in the history
+    /// ([`GENAI_NO_USER_MESSAGE`]). The chat handler refuses that request before inference
+    /// (r092-rcA D5); this is the backstop. A client error: 400 `missing_user_message`.
+    MissingUserMessage,
     /// Anything else — an opaque 500, raw text logged server-side only.
     Opaque,
 }
+
+/// `GenAI`'s text when a vision chat history holds no `user` message (r092-rcA D5).
+const GENAI_NO_USER_MESSAGE: &str = "No user message found";
+
+/// The client text for a vision request with no `user` message (both response shapes).
+pub(crate) const MISSING_USER_MESSAGE: &str =
+    "a vision model needs at least one message with role 'user'";
 
 fn classify_inference_error(
     mm: Option<&Arc<ModelManager>>,
@@ -1035,6 +1122,10 @@ fn classify_inference_error(
         tracing::warn!(model_id, error = %raw, "the model's chat template rejected the request");
         return InferenceErrorKind::TemplateRejected(reason);
     }
+    if raw.contains(GENAI_NO_USER_MESSAGE) {
+        tracing::warn!(model_id, error = %raw, "the vision request has no user message");
+        return InferenceErrorKind::MissingUserMessage;
+    }
     if raw.contains(ENGINE_SHUTDOWN_MARKER) {
         tracing::warn!(model_id, error = %raw, "request aborted: its engine was stopped (eviction or shutdown)");
         return InferenceErrorKind::ModelUnloading;
@@ -1088,6 +1179,63 @@ mod tests {
         });
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(r.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    /// The whole `FilesIncomplete` text, pinned. A numpy Kokoro voices file (the gap as the real
+    /// completeness check composes it) reads "has an unusable voices file", with neither "missing
+    /// required files" nor "could not determine TTS backend" (both would be false) and no
+    /// re-export advice. Ordinary missing files, and a list mixing them with such a gap, keep
+    /// "is missing required files … re-run the model conversion/export". The inference 404 body
+    /// (`model_not_found`) equals the admin text (`Display`) in every case.
+    #[tokio::test]
+    async fn files_incomplete_message_is_pinned_for_own_fix_ordinary_and_mixed_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("voices-v1.0.bin"), b"PK\x03\x04npz").unwrap();
+        std::fs::write(dir.path().join("kokoro-v1.0.onnx"), b"").unwrap();
+        let kokoro_gap =
+            crate::model_completeness::check(dir.path(), crate::model_manager::ModelKind::Tts)
+                .blocking_missing;
+        assert_eq!(kokoro_gap.len(), 1, "{kokoro_gap:?}");
+        let refusal = "Kokoro voices-v1.0.bin is a numpy voices file (the format of the Python \
+                       kokoro-onnx package's voices-v1.0.bin); RustedVINO reads only the bincode \
+                       voices.bin of the Rust Kokoro release (github.com/mzdk100/kokoro, release \
+                       V1.0) — put that voices.bin in the model folder in its place";
+        let ordinary = "openvino_tokenizer.xml".to_owned();
+        let cases = [
+            (
+                kokoro_gap.clone(),
+                format!("model 'kokoro-tts' has an unusable voices file: {refusal}"),
+            ),
+            (
+                vec![ordinary.clone()],
+                "model 'kokoro-tts' is missing required files: openvino_tokenizer.xml — re-run \
+                 the model conversion/export for this model"
+                    .to_owned(),
+            ),
+            (
+                vec![ordinary, kokoro_gap[0].clone()],
+                format!(
+                    "model 'kokoro-tts' is missing required files: openvino_tokenizer.xml, \
+                     {refusal} — re-run the model conversion/export for this model"
+                ),
+            ),
+        ];
+        for (gap, expected) in cases {
+            let err = ModelError::FilesIncomplete("kokoro-tts".to_owned(), gap);
+            assert_eq!(err.to_string(), expected, "admin text");
+            let resp = model_error_response(err);
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["code"], "model_not_found", "{json}");
+            assert_eq!(
+                json["error"]["message"],
+                expected.as_str(),
+                "inference body"
+            );
+        }
     }
 
     /// C8: an unreadable `chat_template` override maps like `FilesIncomplete` (404
@@ -1325,6 +1473,73 @@ mod tests {
             template_rejection_reason("Minja's error:  at row 1").as_deref(),
             Some("(no reason given)")
         );
+        // r092-rcA D4: after a stream's 200 the frame is a client error, not `server_error`.
+        let frame = format!(
+            "{:?}",
+            sse_inference_error_event(None, "qwen3.5", &raw.to_string())
+        );
+        assert!(
+            frame.contains(r#"\"type\":\"invalid_request_error\""#)
+                && frame.contains("template_rejected"),
+            "{frame}"
+        );
+        // Other mid-stream failures keep `server_error`.
+        let other = format!("{:?}", sse_inference_error_event(None, "m", "boom"));
+        assert!(other.contains(r#"\"type\":\"server_error\""#), "{other}");
+    }
+
+    /// r092-rcA D5 backstop: `GenAI`'s "No user message found" is a 400 `missing_user_message`,
+    /// and mid-stream a frame typed `invalid_request_error` — never a 500 or `mid_stream_error`.
+    #[tokio::test]
+    async fn genai_no_user_message_is_a_client_error() {
+        let raw = "ov_vlm generate failed: No user message found in chat history";
+        let resp = inference_error_response(None, "qwen-vl", &anyhow::anyhow!(raw));
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+        assert_eq!(json["error"]["code"], "missing_user_message");
+        assert_eq!(json["error"]["message"], MISSING_USER_MESSAGE);
+        let frame = format!("{:?}", sse_inference_error_event(None, "qwen-vl", raw));
+        assert!(
+            frame.contains(r#"\"type\":\"invalid_request_error\""#)
+                && frame.contains("missing_user_message")
+                && !frame.contains("chat history"),
+            "{frame}"
+        );
+    }
+
+    /// r092-rcA D4: the server's own pre-flight refusal has the same body as `GenAI`'s, its reason
+    /// cut to one line of at most 200 characters.
+    #[tokio::test]
+    async fn the_pre_flight_template_refusal_has_the_same_body() {
+        let body = |resp: Response| async move {
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        let json = body(template_rejected_response("Unexpected message role.\nmore")).await;
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+        assert_eq!(json["error"]["code"], "template_rejected");
+        assert_eq!(
+            json["error"]["message"],
+            "the model's chat template rejected the messages: Unexpected message role."
+        );
+        let long = "x".repeat(300);
+        let json = body(template_rejected_response(&long)).await;
+        let msg = json["error"]["message"].as_str().unwrap();
+        assert!(msg.ends_with(&"x".repeat(200)) && !msg.ends_with(&"x".repeat(201)));
+        let json = body(template_rejected_response("  ")).await;
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("(no reason given)")
+        );
     }
 
     /// K-02d: a frame that cannot be serialised becomes a typed error frame, not an empty
@@ -1344,6 +1559,80 @@ mod tests {
         assert!(
             good.contains(r#"{\"a\":1}"#) || good.contains(r#"{"a":1}"#),
             "{good}"
+        );
+    }
+
+    /// X3 (r092-adm item 5): a load refused while the models that would make room are inside
+    /// their eviction-grace window answers 503 `insufficient_memory` with `Retry-After` = the
+    /// seconds left; a never-fit refusal keeps no header. Same on the admin routes.
+    #[test]
+    fn grace_refusal_503_carries_retry_after_and_never_fit_does_not() {
+        let grace = "insufficient VRAM right now: loading big needs 12.0 GB and at most 4.0 GB can \
+                     be freed now; a were loaded or used less than eviction_grace_secs ago (their \
+                     eviction grace window) and become evictable in 37 s — retry then (nothing \
+                     was evicted)";
+        let resp = model_error_response(ModelError::InsufficientMemory(grace.to_owned()));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "37");
+        let never = "insufficient VRAM: … this load can never fit, nothing was evicted";
+        let resp = model_error_response(ModelError::InsufficientMemory(never.to_owned()));
+        assert!(resp.headers().get("retry-after").is_none());
+        let admin = admin_insufficient_memory(grace.to_owned());
+        assert_eq!(admin.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(admin.headers().get("retry-after").unwrap(), "37");
+        assert!(
+            admin_insufficient_memory(never.to_owned())
+                .headers()
+                .get("retry-after")
+                .is_none()
+        );
+    }
+
+    /// r092-nf: a load refused up front only by live free system memory (the box's static
+    /// ceiling would hold it) is transient: 503 `insufficient_memory` + `Retry-After: 5`, on the
+    /// inference routes and the admin routes alike; "can never fit" keeps no header, and (owner
+    /// O2) neither does a refused resize that left the model unloaded.
+    #[test]
+    fn live_memory_refusal_503_carries_retry_after() {
+        let live = format!(
+            "insufficient system memory: loading m needs ~3.0 GB (weights 2.0 + KV 1.0 + margin \
+             0.0), but even evicting every evictable model in this domain would leave only ~3.0 \
+             GB system RAM available and 1.0 GB must stay free for the OS{} — limited by live \
+             free memory: the system has 3.0 GB available now (`system_ram_budget_gb` is not set)",
+            crate::model_manager::LIVE_SHORT_PHRASE
+        );
+        assert!(crate::model_manager::live_memory_refusal(&live));
+        let resp = model_error_response(ModelError::InsufficientMemory(live.clone()));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
+        let admin = admin_insufficient_memory(live.clone());
+        assert_eq!(admin.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(admin.headers().get("retry-after").unwrap(), "5");
+        for tail in [
+            "the resize was refused, and reloading m at its previous 2.0 GiB KV cache failed too \
+             (x), so it stays unloaded (resize_not_restored); load it again if it is still needed",
+            "m was unloaded for the KV resize and stays unloaded; load it again (with its \
+             previous kv_cache_gb) if it is still needed",
+        ] {
+            let left = format!("{live} — {tail}");
+            assert!(
+                admin_insufficient_memory(left)
+                    .headers()
+                    .get("retry-after")
+                    .is_none(),
+                "{tail}"
+            );
+        }
+        let never = "insufficient system memory: … free for the OS — even all the system RAM this \
+                     server may use could not hold it beside the reservation — this load can \
+                     never fit, nothing was evicted — limited by total system RAM, 30.5 GB less …";
+        let resp = model_error_response(ModelError::InsufficientMemory(never.to_owned()));
+        assert!(resp.headers().get("retry-after").is_none());
+        assert!(
+            admin_insufficient_memory(never.to_owned())
+                .headers()
+                .get("retry-after")
+                .is_none()
         );
     }
 

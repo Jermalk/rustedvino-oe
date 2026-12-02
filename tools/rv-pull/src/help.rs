@@ -1,0 +1,269 @@
+//! `rv-pull --help` text. clap's `wrap_help` feature is off (it would add a crate), so clap prints
+//! these lines as written: every line is wrapped by hand, and a test keeps the rendered help
+//! within [`WIDTH`] columns. The behaviour described here is the README's; tests pin the exit
+//! codes to its contract table, parse every example with the real flag definitions and parse
+//! the catalog entry with the real catalog parser.
+
+/// The widest line the rendered help may have.
+#[cfg(test)]
+pub const WIDTH: usize = 100;
+
+/// The one-line summary (`-h`, and the top of `--help`).
+pub const ABOUT: &str = "(beta) Download a model from Hugging Face into a RustedVINO model \
+                         folder; rerun to resume";
+
+/// The minimal user catalog shown under YOUR CATALOG (a literal, so `concat!` can use it).
+macro_rules! catalog_example {
+    () => {
+        concat!(
+            "    {\"version\": 1, \"models\": [\n",
+            "      {\"id\": \"qwen3-1.7b-int8\", \"repo\": \"OpenVINO/Qwen3-1.7B-int8-ov\", ",
+            "\"kind\": \"text_gen\",\n",
+            "       \"size_gb\": 2, \"licence\": \"apache-2.0\"}\n",
+            "    ]}\n",
+        )
+    };
+}
+#[cfg(test)]
+pub(crate) use catalog_example;
+
+/// The top of `--help`, above the usage line.
+pub const LONG_ABOUT: &str = concat!(
+    "(beta) Download a model from Hugging Face into a RustedVINO model folder.\n",
+    "\n",
+    "WHAT IT DOES\n",
+    "  Fetches every file of one Hugging Face model repo at one commit into a folder, checks each\n",
+    "  file against the Hub's hashes, and leaves a folder the server can load. NAME is an id from\n",
+    "  the curated catalog (rv-pull --list) or any public org/repo; a repo that is not in the\n",
+    "  catalog prints a \"not curated\" note (its files are checked, but nobody has checked that it\n",
+    "  runs on RustedVINO). A catalog id, or an org/repo the catalog lists, pulls the commit its\n",
+    "  entry pins (--list shows it), not whatever main is today. Usually `rv pull` runs it: rv\n",
+    "  picks the folder under models_dir and offers `rv add` afterwards. Run on its own, it fills\n",
+    "  --dest (or ./<folder>) and stops.\n",
+    "  Every section below (resume, takeover, catalog, environment, exit codes) applies to both.",
+);
+
+/// Below the options in `--help`.
+pub const AFTER_LONG_HELP: &str = concat!(
+    "WHERE FILES GO\n",
+    "  Into --dest, else ./<folder> in the current directory. <folder> is the catalog entry's\n",
+    "  \"folder\" (default: the repo's name, the part after the /); `rv-pull --resolve NAME`\n",
+    "  shows it. The folder is created when missing. rv-pull adds two files of its own:\n",
+    "  .rv-pull.json (the manifest: repo, pinned commit, file list, \"complete\") and\n",
+    "  .rv-pull.lock (one pull per folder at a time: a second pull into it exits 2; on a\n",
+    "  filesystem without file locks, one note says so and the pull goes on unprotected).\n",
+    "\n",
+    "RESUME\n",
+    "  No flag: rerun the same command. Verified files are skipped, <file>.part files continue\n",
+    "  where they stopped, and one line says what resumed. A folder that is already\n",
+    "  complete prints \"nothing to do\" without touching the network.\n",
+    "  - The first run pins the commit in .rv-pull.json, so a branch that moves between runs\n",
+    "    cannot mix revisions; a --revision that is another commit, into the same folder, is\n",
+    "    refused (exit 2), and so is a catalog pin that names another commit than the folder's.\n",
+    "    To move a folder to a newer commit, remove it and pull again.\n",
+    "  - Ctrl-C, SIGTERM and SIGHUP stop cleanly (exit 7) and print the rerun line. A second\n",
+    "    Ctrl-C exits at once (still resumable); a repeated SIGTERM/SIGHUP is ignored.\n",
+    "  - Connection drops and stalls (no data for 30 s) are retried with backoff (1, 2, 4, 8,\n",
+    "    16 s). HTTP 429 waits the server's Retry-After (10 s without one); a 5xx waits its\n",
+    "    Retry-After when it sends one, else the backoff; no wait is longer than 60 s. 5 retries\n",
+    "    per file; the count resets whenever a retry made progress. (The file-list requests\n",
+    "    retry 429 and 5xx with the backoff only.)\n",
+    "  - Free space is checked before the start: download size + 256 MiB.\n",
+    "  - A damaged or missing manifest in a folder rv-pull made is not a dead end: every file\n",
+    "    on disk is re-checked and .part files resume. That re-pins the folder to the revision's\n",
+    "    current commit; files that only the old commit had may remain.\n",
+    "\n",
+    "VERIFICATION\n",
+    "  Every file is checked before it is renamed into place: large files (Git LFS) against\n",
+    "  Hugging Face's sha256, small files against their git checksum, size only when the Hub\n",
+    "  lists neither. A mismatch deletes the bad copy (exit 5; a rerun downloads it again).\n",
+    "  Nothing is written through a symbolic link inside the model folder: a linked directory on\n",
+    "  a listed file's path is refused (exit 2, naming the link); a link at a .part or final file\n",
+    "  name is removed (only the link, never its target) and replaced by a real file. The model\n",
+    "  folder itself may be a link. If a link replaces a directory while a file in it downloads,\n",
+    "  the finished file stays as a .part in the real directory: put that directory back and\n",
+    "  the same command resumes.\n",
+    "\n",
+    "TAKING OVER A FOLDER\n",
+    "  A destination that exists, is not empty and was not made by rv-pull is filled only with\n",
+    "  your consent. rv-pull first fetches the file list and checks every listed file already\n",
+    "  there (it hashes each one of the right size: a large folder can take a minute), then\n",
+    "  asks once on the terminal:\n",
+    "    <folder> exists and was not made by rv-pull: N match Hugging Face, M will be replaced,\n",
+    "    K to download — take over? Files that match Hugging Face are kept, others are replaced. [y/N]\n",
+    "  --force answers yes without asking and prints the same counts. Without a terminal and\n",
+    "  without --force the pull is refused (exit 2). Ctrl-C at the question is a no (exit 2).\n",
+    "  Taking over keeps the matching files, replaces mismatched or missing ones (a mismatched\n",
+    "  copy stays until its verified replacement is renamed over it), and never deletes a file\n",
+    "  the list does not name (one note line lists them). Refused even with --force (exit 2):\n",
+    "  - no listed file matches: the folder holds something else;\n",
+    "  - a <file>.part is already there: it is not rv-pull's, so it is never resumed or deleted;\n",
+    "  - the folder holds rv-pull's pull of another repo, or of another commit.\n",
+    "\n",
+    "YOUR CATALOG\n",
+    "  Your own entries go in a file named rv-pull-catalog.json. rv-pull reads --catalog-file\n",
+    "  FILE, else rv-pull-catalog.json next to $RUSTEDVINO_CONFIG when that file exists (the\n",
+    "  server config itself is never read). `rv pull` looks next to rv's config file and passes\n",
+    "  it on as --catalog-file. The format is the built-in catalog's: `rv-pull --list --json`\n",
+    "  prints it, a ready template. One minimal entry:\n",
+    catalog_example!(),
+    "  Required: id, repo, kind, size_gb, licence. Optional: folder (default: the repo's name),\n",
+    "  revision (a full 40-hex commit sha: the commit pulled, unless --revision overrides it; no\n",
+    "  revision: main), about. Any other key is ignored, with one warning line naming it (so a\n",
+    "  catalog written for a newer rv-pull still loads). id: letters, digits, - _ .; size_gb:\n",
+    "  the approximate download size in GB, >= 0 (shown by --list); kind: informational (the\n",
+    "  server detects it).\n",
+    "  - An entry whose id is also a built-in id replaces it (one note line names the ids it\n",
+    "    replaced); the others are added. --list marks your entries [user].\n",
+    "  - NAME given as org/repo: when a built-in entry and yours point at that repo, yours wins.\n",
+    "  - With --catalog-url, your entries go on top of that catalog instead of the built-in one.\n",
+    "  - A file that is not valid (bad JSON, a version other than 1, duplicate id, bad repo or\n",
+    "    folder name, a revision that is not a full commit sha) stops rv-pull (exit 2, naming the\n",
+    "    file and the problem). A --catalog-file that does not exist is the same error; a missing\n",
+    "    rv-pull-catalog.json next to the config is not used.\n",
+    "\n",
+    "ENVIRONMENT\n",
+    "  RUSTEDVINO_CONFIG   the server config's path: rv-pull-catalog.json is looked for next to\n",
+    "                      it (unless --catalog-file is given)\n",
+    "  ALL_PROXY, HTTPS_PROXY, HTTP_PROXY (or lower case)\n",
+    "                      an http:// or https:// proxy for every request; the first of the\n",
+    "                      three that is set and valid is used, whatever the URL's scheme.\n",
+    "                      Socks proxies are not supported: a socks:// value in the first\n",
+    "                      variable that is set is not used, and it hides the later ones.\n",
+    "  NO_PROXY            hosts that bypass the proxy (or no_proxy): host, .host, *.host, *\n",
+    "  HF_ENDPOINT         the Hub's base URL (default: https://huggingface.co), e.g. a mirror\n",
+    "  RV_PULL_STALL_SECS  test/slow-link tunable: seconds without data that count as a stall\n",
+    "                      (default: 30; at least 1)\n",
+    "  RV_PULL_RETRIES     test tunable: retries per file (default: 5)\n",
+    "  RV_PULL_BACKOFF_MS  test tunable: the first retry's wait in ms, doubled per retry\n",
+    "                      (default: 1000)\n",
+    "  RV_PULL_POLL_MS     test tunable: how often a wait checks for Ctrl-C, in ms (default:\n",
+    "                      200; 10 to 60000)\n",
+    "  RV_PULL_RERUN       internal, set by `rv pull`: the command its rerun line names, and\n",
+    "                      advice worded for rv; do not set it yourself\n",
+    "  No token is used: private and gated repos are refused (exit 3).\n",
+    "\n",
+    "EXIT CODES\n",
+    "    0  ok           every file present and verified\n",
+    "    2  usage        bad arguments, or a destination the download will not write into\n",
+    "    3  not-found    unknown name; repo missing, private or gated; bad revision (or the Hub\n",
+    "                    answers a commit with another one); a pinned commit the Hub no longer\n",
+    "                    has\n",
+    "    4  network      network trouble outlasted the retries; downloaded bytes are kept\n",
+    "    5  verify       a file did not match its sha256 / size; the bad copy was deleted\n",
+    "    6  disk         local disk trouble: not enough free space (before the start or while\n",
+    "                    writing), or a write/read the OS refused (permissions, read-only disk)\n",
+    "    7  interrupted  Ctrl-C / SIGTERM / SIGHUP; a second Ctrl-C exits at once\n",
+    "  Rerunning the same command resumes after 4, 5 (that file starts over), 6 (once space is\n",
+    "  freed; other disk errors need their cause fixed first) and 7.\n",
+    "\n",
+    "BETA\n",
+    "  rv-pull is a separate helper binary; it ships next to rv in the Linux release bundle.\n",
+    "  For `rv pull`, keep it next to rv or on PATH.\n",
+    "\n",
+    "EXAMPLES\n",
+    "  # the curated catalog; then the same as JSON (a template for your own catalog)\n",
+    "  rv-pull --list\n",
+    "  rv-pull --list --json\n",
+    "  # a catalog id into a folder of your choice (on its own, rv-pull registers nothing)\n",
+    "  rv-pull qwen3-0.6b --dest ~/models/qwen3-0.6b-int4-ov\n",
+    "  # interrupted (Ctrl-C, a dropped link)? run the very same line again: it resumes\n",
+    "  rv-pull qwen3-0.6b --dest ~/models/qwen3-0.6b-int4-ov\n",
+    "  # by org/repo: any public repo works (this one is in the catalog: ./qwen3-0.6b-int4-ov)\n",
+    "  rv-pull OpenVINO/Qwen3-0.6B-int4-ov\n",
+    "  # override the catalog's pinned commit (a note says when the commit you get differs)\n",
+    "  rv-pull qwen3-0.6b --revision main\n",
+    "  # where would it go? (one JSON line; downloads nothing)\n",
+    "  rv-pull qwen3-0.6b --resolve\n",
+    "  # take over a folder you filled yourself, without the question\n",
+    "  rv-pull qwen3-0.6b --dest ~/models/qwen3-0.6b-int4-ov --force\n",
+    "  # an id from your own catalog file\n",
+    "  rv-pull qwen3-1.7b-int8 --catalog-file ~/rv-pull-catalog.json",
+);
+
+/// Below the options in `-h`.
+pub const AFTER_HELP: &str = "Resume: rerun the same command. Exit codes 0, 2-7. \
+                              Sections and examples: rv-pull --help";
+
+/// The arguments' texts: `(short, long)`.
+pub mod arg {
+    /// NAME.
+    pub const NAME: (&str, &str) = (
+        "a catalog id (see --list) or a Hugging Face org/repo",
+        concat!(
+            "a catalog id (see --list), e.g. qwen3-0.6b, or any public Hugging Face org/repo,\n",
+            "e.g. OpenVINO/Qwen3-0.6B-int4-ov. Needed unless --list.",
+        ),
+    );
+    /// `--dest`.
+    pub const DEST: (&str, &str) = (
+        "the model folder to fill (default: ./<folder>)",
+        concat!(
+            "the model folder to fill; created when missing. Default: ./<folder>, where <folder>\n",
+            "is the catalog entry's folder or the repo's name (see --resolve). A folder rv-pull\n",
+            "did not make needs consent (see TAKING OVER A FOLDER).",
+        ),
+    );
+    /// `--revision`.
+    pub const REVISION: (&str, &str) = (
+        "branch, tag or commit (default: the catalog's pin, else main)",
+        concat!(
+            "the branch, tag or commit to pull (default: the commit the catalog entry pins, shown\n",
+            "by --list; else main). It overrides the pin; a note says so when that gives another\n",
+            "commit than the curated one. The first run pins the commit it resolved to; rerunning\n",
+            "the same command keeps it, and a --revision (or a catalog pin) that is another commit\n",
+            "is refused (exit 2).",
+        ),
+    );
+    /// `--list`.
+    pub const LIST: (&str, &str) = (
+        "print the catalog and exit",
+        concat!(
+            "print the catalog (built-in or --catalog-url, plus your entries, marked [user]) and\n",
+            "exit; downloads nothing. Not with NAME, --dest, --revision, --resolve or --force.",
+        ),
+    );
+    /// `--json`.
+    pub const JSON: (&str, &str) = (
+        "with --list: print the catalog as JSON",
+        concat!(
+            "with --list only: print the catalog as JSON, in the catalog file format (no [user]\n",
+            "marks): a template for rv-pull-catalog.json. Default: a table.",
+        ),
+    );
+    /// `--resolve`.
+    pub const RESOLVE: (&str, &str) = (
+        "print what NAME resolves to (one JSON line); downloads nothing",
+        concat!(
+            "print what NAME resolves to as one JSON line (name, repo, folder, curated, kind,\n",
+            "licence, revision: the commit the catalog pins, or null) and exit; downloads nothing.\n",
+            "Needs NAME; not with --force.",
+        ),
+    );
+    /// `--force`.
+    pub const FORCE: (&str, &str) = (
+        "take over a folder rv-pull did not make, without asking",
+        concat!(
+            "take over a folder rv-pull did not make without asking (default: ask on a terminal,\n",
+            "refuse without one): matching files are kept, others are replaced, nothing is\n",
+            "deleted. It does not override the refusals listed under TAKING OVER A FOLDER.",
+        ),
+    );
+    /// `--catalog-url`.
+    pub const CATALOG_URL: (&str, &str) = (
+        "use the catalog at this URL instead of the built-in one",
+        concat!(
+            "use the catalog at this URL (same format) instead of the built-in one (default:\n",
+            "built-in). Your catalog file still goes on top of it.",
+        ),
+    );
+    /// `--catalog-file`.
+    pub const CATALOG_FILE: (&str, &str) = (
+        "your own catalog entries, on top of the catalog",
+        concat!(
+            "your own catalog entries (same format), on top of the catalog (see YOUR CATALOG).\n",
+            "Default: rv-pull-catalog.json next to $RUSTEDVINO_CONFIG, if that file exists. A\n",
+            "file given here that does not exist is an error (exit 2).",
+        ),
+    );
+}

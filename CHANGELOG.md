@@ -6,6 +6,459 @@ All notable changes to RustedVINO are recorded here. The format follows
 semver claim). Full release notes, with measurements and download instructions, are on each
 [GitHub release](https://github.com/Jermalk/rustedvino-oe/releases).
 
+## [0.9.2] — 2026-12-03
+
+### Upgrade notes from 0.9.1
+- **At most 2 images per chat request by default.** The built-in `max_images_per_request` is now `2` (was `16`) and
+  the shipped `config.example.json` sets `2` (0.9.1 shipped `4`); a request with a third image in its last message is a
+  `400 too_many_images` naming `max_images_per_request`. A config that writes the key out keeps its value: lower a `4`
+  (0.9.1's advice) or a `16` (from `fill-config-defaults.py`) to `2` on a box without RAM to spare. To allow more,
+  set a higher value in `config.json` and restart; do it only with RAM to spare (on 0.9.1, an Arc Pro B70 with 62 GB
+  handled 4). See Changed and Known issues.
+- **Kokoro-82M needs espeak-ng installed** (e.g. `apt install espeak-ng`; tested with espeak-ng 1.51 and 1.52), like Piper
+  voices. Without it, or with an espeak-ng that phonemizes the load-time reference sentence differently, the model
+  refuses to load; the client gets the generic load failure and the server log names the cause.
+  Kokoro's English is no longer garbled and it is back on the supported list. Its folder needs the bincode
+  `voices.bin`, not the Python package's `voices-v1.0.bin` (README). See Fixed.
+- **Write out the new global setting:** run `scripts/fill-config-defaults.py config.json` (now in the Linux bundle)
+  to add `neutralize_special_tokens` (default `true`) and any other setting your file lacks. With it on, a model's own
+  control-token strings in client text are read as plain text (see Security).
+- **`503 insufficient_memory` messages end with ` — limited by …`**, naming the limit and both figures. A client that
+  matches the old text exactly should match the start or the `code`. `POST /v1/admin/models/{id}/check` gains
+  `domain` and, when the load does not fit, `refused_by` (values `device_headroom`, `busy`, `eviction_grace`,
+  `total_vram_gb`, `domain_budgets`, `device_memory`, `system_memory`, `system_ram_budget_gb`, `live_free_memory`).
+- **An on-demand model that can never fit answers `503 insufficient_memory` at once** (no `Retry-After`, an HTTP
+  error also for a stream) instead of `503 model_unavailable` + `Retry-After` on every retry. "Can never fit" is
+  judged against the most memory the box could ever offer the model: its memory budget, and for system RAM
+  `MemTotal` (or `system_ram_budget_gb` when smaller) less `system_ram_reservation_gb`; such a refusal names that
+  ceiling (`refused_by` `system_ram_budget_gb` or `system_memory`). A load refused only by the live free system
+  memory is not "never": it is answered just as early, with the same code, but says it does not fit now and carries
+  `Retry-After: 5` (see Fixed). **After a background
+  on-demand load fails, the next request within 60 s gets that failure once** (its own status, e.g. `404` for
+  missing model files, or `500` when the failure has no code); the request after that starts a new load.
+- **`Retry-After` on the eviction-grace refusal:** the admin load routes, and an inference request that waits for its
+  on-demand load (`on_demand_wait_secs` above `0`), get `503 insufficient_memory` + `Retry-After: <seconds until
+  evictable>`. With `on_demand_wait_secs` `0` an on-demand request still gets `503 model_unavailable` +
+  `Retry-After: 5`.
+- **Realtime: a model another session is already loading is awaited.** `model_selection` now reports it as
+  `requested` with `model_loading` `started` / `ready`, not `substituted` + `not_resident_no_headroom`; turn errors use
+  readable text ("model is currently loading", not `Loading`). See REALTIME.md "Model resolution".
+- **Stop strings are character-exact, and the cut keeps the whitespace before it.** Stop `wor` on "Hello, world"
+  now returns `Hello, ` (was `Hello,`) and stop `l` on "Hello" returns `He` (was `Hello`), streaming or not, with or
+  without `tools`. A client that trimmed the reply itself can stop doing so; one that compares replies byte for byte
+  sees the trailing space.
+- **Status codes and codes that changed:** chat to a speech, image, reranking or decision model is a `400
+  unsupported_operation` naming the route to use (was `501 not_implemented`); a vision request with no `user`
+  message is a `400 missing_user_message` (was `500`, or an error frame after the `200`); a vision chat template that
+  refuses the messages is a `400 template_rejected` before a stream starts where the server can render the same
+  template (see Fixed), and where it cannot, the stream's error frame is now typed `invalid_request_error` (was
+  `server_error`); a vision request whose image tokens leave no room is a `400 context_length_exceeded` before any
+  image is decoded.
+- **A forced unload or eviction of a vision model now succeeds** when its generation runs past the drain deadline:
+  the running stream ends with a `model_unloading` error frame and the unload reports it as aborted. 0.9.1 waited for
+  the generation to finish and answered the unload with `503` (`eviction_incomplete`).
+- **Replies that read differently:** a tool-call reply cut at `max_tokens` reports `finish_reason` `length` (was
+  `tool_calls`), and text written beside tool calls is returned in `content`; a reply cut inside the reasoning no
+  longer gets the `*(thinking was cut off by max_tokens limit)*` text; Bielik v3.0 answers with thinking off unless
+  the request turns it on, and Bielik's reasoning arrives in `reasoning_content`; a Qwen XML call that lacks a required
+  parameter comes back as `content` with a warning in the log instead of a call with `{}` arguments.
+- **Speech-to-text `language` is checked against the chosen model's own list** (`languages` on
+  `GET /v1/admin/models`): `yue` on a Whisper v1/v2 model is now a `400 invalid_language`, and an English-only (`.en`)
+  model is given no language at all.
+- **A vision model the server has no image-token rule for is charged one token per 28 × 28 pixels, uncapped.** A
+  model with a small fixed count per image (e.g. LLaVA-1.5, 4k context) can get a `400 context_length_exceeded` for
+  one large photo that 0.9.1 answered. Qwen-VL, Gemma (when its files give the count) and InternVL have their own
+  rules.
+- **`GET /v1/models` and `GET /v1/admin/models` list chat models first**, then the other kinds, each group by id.
+
+### Added
+- **`rv pull MODEL` (beta):** downloads a model from Hugging Face into `models_dir`, then offers `rv add`. It runs a
+  separate beta helper, `rv-pull`, which the Linux bundle now carries next to `rv` (its source is in `tools/rv-pull`;
+  `rv` looks for it next to itself first, then on `PATH`); without it `rv pull` prints one sentence and exits 127.
+  The helper resumes interrupted downloads, stops cleanly on SIGINT/SIGTERM/SIGHUP, and refuses to write through
+  links. A built-in catalog of 36 models tested on the project's own machines, each pinned to a commit
+  (`--revision` overrides, with a note), is extended by an optional `rv-pull-catalog.json` next to the
+  config. `rv-pull --list` shows the catalog. A folder `rv-pull` did not create is taken over only after a question on
+  a terminal, or with `--force`.
+- **Each speech-to-text model lists the languages it accepts:** `GET /v1/admin/models` gains `languages` on STT
+  entries (in every state, omitted for other kinds), read from the model's `generation_config.json` when it is
+  registered: 100 codes for Whisper large-v3 and large-v3-turbo, 99 (no `yue`) for v1/v2 models and their
+  fine-tunes such as PhoWhisper, `["en"]` for an English-only (`.en`) model. A model whose file says nothing usable
+  accepts every Whisper code, with a warning in the log naming it. Codes are listed and matched lower-case; a file
+  that spells a key in upper case (`<|PL|>`) has the engine given that spelling. A model refused translation whose
+  file is not English-only (no `"is_multilingual": true` with a `translate` task) gets a `model_cannot_translate`
+  message that says so instead of calling it English-only.
+- **`rv resolve`:** prints what `rv` would use: the config file, `models_dir`, the keys file, whether an admin key is
+  available (never the key itself) and the server URL. No `--json`.
+- **`rv list` marks half-pulled folders**; `rv list --json` gains `on_disk_incomplete`.
+- **A registration warning for an ungated accelerator model:** a GPU or NPU model with `vram_gb: 0.0` on a domain
+  that has a memory budget logs one WARN naming the model when it is registered (at startup, `rv add`, a config
+  reload or a policy change that re-places it): it books nothing against the budget. Nothing else changes; set the
+  model's real footprint to silence it.
+- **Memory refusals name the limit.** A `503 insufficient_memory` "can never fit" / "only … available" message now
+  ends with what limited it and both figures: `total_vram_gb`, `domain_budgets`, the device's own memory, the
+  derived system budget, `system_ram_budget_gb`, or live free memory. The server logs each such refusal once
+  (`load refused: insufficient memory`, fields `model`, `limit`, `limit_gb`, `avail_gb`).
+  `POST /v1/admin/models/{id}/check` gains `domain` and, when the load does not fit, `refused_by`; `rv load`/`rv check`
+  use them (and print when the grace window ends) instead of guessing the gate.
+- **Image tokens count in vision admission.** Each chat image's tokens are estimated from its header size (after the
+  `max_image_pixels` downscale) by the model's own preprocessor rule — Qwen-VL resize grid, a fixed per-image count
+  such as Gemma's, InternVL's tiling, else one token per 28 × 28 pixels — and added to the prompt before admission.
+  An over-limit request is a `400 context_length_exceeded` before any image is decoded, instead of reaching the
+  engine. Estimates: the Qwen rule is checked against a measured count, and the InternVL rule on hardware
+  (InternVL2.5-8B: exact at 2000 × 2000 and 448 × 448, 256 tokens over at 1920 × 1080); the Gemma rule is read from
+  the model's files, not measured. A model on the generic estimate still
+  shows `kv_admission_low_confidence` / `uncounted_image_admissions`. That estimate (any other vision model: one
+  token per 28 × 28 pixels, uncapped) is a guess, and a request over the limit on it is still refused: a model
+  with a small fixed count per image that the server does not recognise (e.g. LLaVA-1.5: 576 tokens an image,
+  4k context) is charged 5,188 tokens for one 2000 × 2000 photo and gets a `400 context_length_exceeded` where
+  0.9.1 answered. The Qwen-VL, Gemma (when its files give the count) and InternVL families have their own rules and are not
+  on it. The image share now also counts in the
+  vision `max_tokens` clamp and the transient device-headroom lease.
+- **Reproducibility fields.** `GET /v1/admin/models` gains `enable_prefix_caching` per loaded model: whether its
+  engine was built with prefix caching (omitted while not loaded and for engines without the setting: NPU,
+  embedding, reranking, speech, image). A chat response's `sampling` object (JSON body and every SSE chunk) gains
+  the same `enable_prefix_caching` and `seed`, the seed the engine was given — the client's, or the one the server
+  drew for a request without one (now below 2^53, so a JSON client can send it back exactly).
+
+### Fixed
+- **Kokoro-82M English is no longer garbled:** Kokoro now gets its phonemes from **espeak-ng, run as a separate
+  program** (US English for every voice, UK `bf_*`/`bm_*` included), the front end of the reference Python package
+  (`kokoro_onnx`), instead of the `kokoro-tts` library's built-in converter, which dropped sounds such as the "wh" in *which* and misread
+  words (*the* as *while*, *does* as *does not*). Like Piper voices, Kokoro now **needs espeak-ng installed** (e.g.
+  `apt install espeak-ng`; never linked or shipped): at load the server checks that espeak-ng phonemizes a reference
+  sentence as expected and refuses the model if it is missing or differs; the error shows the expected and actual
+  phonemes and says to check `espeak-ng --version` (tested with espeak-ng 1.51 and 1.52). On Windows, Kokoro and Piper need
+  `espeak-ng.exe` on `PATH` (not yet tested on Windows). A `.` or `,` between two digits is not a split point, so
+  "3.5 million" and "1,000" are read as numbers. Long input (more than about 500 phonemes) is split into runs the
+  model takes; before, the Kokoro engine thread panicked and the request got `503`. Measured with whisper-base
+  reading the audio back, three voices: word errors 175 of 240 before, 3 of 240 after. Kokoro is back on the
+  supported list.
+- **Removed the `kokoro-tts` crate, which bundled espeak-ng-derived code;** Kokoro now runs espeak-ng as a separate
+  program.
+- **A Kokoro folder with the Python kokoro-onnx package's `voices-v1.0.bin` is refused with a clear message.** That
+  file is numpy, not the bincode `voices.bin` of the Rust Kokoro release that the server reads. Recognised by its
+  content, it is now refused before the load starts, as missing model files are (`404`), with a message naming the
+  `voices.bin` to use; before, the load failed with a `500` and a misleading "voice name not UTF-8". See README.
+- **An on-demand model that can never fit is refused at once** with `503 insufficient_memory` naming the limit, on
+  every route that would start its load, streaming included (an HTTP error, not an SSE frame), instead of
+  `503 model_unavailable` + `Retry-After` while a load that must fail runs (and again on every retry). It is not
+  given while another model is loading or being evicted (the load decides then). After a background on-demand load
+  fails, the next request within 60 s gets that failure once (a failure without a code as `500`); the one after
+  starts a new load. Transient refusals (busy models, the grace window, a stalled device, live free memory) and
+  loads whose caller saw the error (`rv load`) are not replayed.
+- **A load refused only by live free system memory says it does not fit now, with `Retry-After: 5`**, not "can
+  never fit". "Can never fit" (no `Retry-After`) is kept for a load that the box's static ceiling cannot hold:
+  `MemTotal`, or `system_ram_budget_gb` when smaller, less `system_ram_reservation_gb` (or the memory budget, as
+  before). When only the live reading refuses, the message reads "… — this load does not fit now: not enough system
+  memory is free now — retry later, nothing was evicted — limited by live free memory: …" and the
+  `503 insufficient_memory` carries `Retry-After: 5`. An on-demand request gets it at once, before any load starts,
+  at any `on_demand_wait_secs` and streaming included (an HTTP error, not an SSE frame); the admin load, add and
+  resize routes get the same header, except a resize refusal that left the model unloaded (the message carries
+  `resize_not_restored`, or says the model "was unloaded for the KV resize and stays unloaded").
+  `/check` names it `live_free_memory`, as before. Before, such a refusal said "this load can never fit" with no
+  `Retry-After`, so a client did not retry a load that could succeed once another program freed memory.
+- **A system-RAM refusal that can never fit names the real ceiling.** "— limited by `system_ram_budget_gb` = … GB
+  less `system_ram_reservation_gb` = … GB" when the budget is the ceiling, "— limited by total system RAM, … GB less
+  `system_ram_reservation_gb` = … GB" when `MemTotal` is; `/check`'s `refused_by` says `system_ram_budget_gb` or
+  `system_memory` to match. Before, a load above the budget whose live figure was lower still named
+  `live_free_memory` ("`system_ram_budget_gb` … is not the limit").
+- **`Retry-After` on the eviction-grace refusal:** a load refused only because the models that would make room are
+  inside `eviction_grace_secs` answers `503 insufficient_memory` + `Retry-After: <seconds until evictable>` on the
+  admin load routes, and on an inference request that waits for its on-demand load (`on_demand_wait_secs` above `0`;
+  a waited stream gets the message in its SSE error frame, without the header). With `on_demand_wait_secs` `0` an
+  on-demand request still gets `503 model_unavailable` + `Retry-After: 5`. The `LRU eviction to make room` log line is written when the eviction starts,
+  not when the victim is picked (it could precede `model evicted` by the drain, or name a model not evicted).
+- **A forced unload or eviction of a vision model stops its running generation** at the next streamed chunk once the
+  drain deadline passes (the client gets `model_unloading`, as with a text model; a queued request is not started),
+  instead of running it to the end and answering `503 eviction_incomplete`. Process shutdown now also stops a
+  running vision generation at its next chunk, like a text model's (before, shutdown waited for it to finish).
+  New log line `VLM generation aborted:
+  the engine is being stopped (forced eviction or shutdown)`.
+- **Realtime: a model another session is already loading is awaited.** `model_selection` reports it as `requested`
+  with `model_loading started` / `ready`, instead of `substituted` + `not_resident_no_headroom` with the requested id
+  itself and no load notice (a load already past its `load_timeout_secs` is not awaited: resolution goes on as
+  before). See REALTIME.md "Model resolution". A turn that reaches a model still loading gets "model is currently loading" (and other
+  model errors their readable text), not the bare `Loading`.
+- **Stop strings are character-exact (a 0.9.1 known issue).** On `/v1/chat/completions` and `/v1/completions`,
+  streaming or not, the returned text now ends right before the first stop string and never contains it, as with
+  OpenAI: stop `l` on "Hello" returns `He` (was `Hello`), stop `wor` on "Hello, world" returns `Hello, ` (was
+  `Hello,`), in both modes and with `tools` (a non-streaming reply keeps the whitespace right before the stop, as
+  the stream does; with `tools` it is trimmed when a tool-call block was removed from the middle of the cut text). The reply ends as soon as a stop string is complete (final chunk,
+  usage, `[DONE]`; a non-streaming request is answered at once) and its generation is stopped, also where the engine
+  itself did not match the stop; such a request is counted as a finished request in the metrics and logs a DEBUG
+  line, not `client disconnected`. `usage.completion_tokens` counts the tokens up to the one that completed it. The
+  match costs time linear in the text, also for long stop strings. A cut reply reports
+  `finish_reason: "stop"`, also when the token limit was reached in the same step. A stop inside the reasoning ends
+  the reply there (empty `content`); with tools, a call the stop cuts through is not returned. Streaming with `stop`
+  holds back at most the longest stop string's length minus one character until it can no longer start a stop
+  string; a request without `stop` is not held back. Empty stop strings are dropped before generation. See
+  INTERFACE.md "`stop`".
+- **gpt-oss: a whitespace stop that completes in a blank reasoning ends a non-streaming reply there**, as the stream
+  does: `finish_reason: "stop"`, empty `content`, no `reasoning_content` (for example stop `"\n\n"` when the model
+  opens its analysis with a blank line).
+- **`rv restart` no longer stops a server it would then refuse to start.** It runs `rv start`'s checks first (the
+  config is a file, the server would listen on the port rv was given, a server executable sits next to `rv`); when
+  one fails it prints the same error and exit code as `rv start` and the running server is left alone. Before, it
+  stopped the server and only then refused, leaving nothing running.
+- **The Linux bundle ships `scripts/fill-config-defaults.py`.** CONFIG.md and the upgrade notes told users to run
+  it since 0.7.x, but no bundle contained it. Without `--binary` it now uses the bundle's `rustedvino` launcher when
+  there is no `target/release/rustedvino` (a source tree). The bundle README's step 3 says how to use it on an
+  upgrade. On 0.9.1 and older bundles: take the script from the repository and pass `--binary ./rustedvino`.
+- **A model that moves to another device no longer leaves its old per-device gauges at their last values** on
+  `/metrics` (`rustedvino_model_loaded 1`, the decode gauge, request counts): they are reset to 0 once the move is
+  seen. Counters, histograms and the last load duration are kept.
+- **`rv metrics` prints `decode -` for embedding, reranking, STT, TTS, image and decision models** instead of
+  `decode 0.0 tok/s` (they do not decode text); `rv metrics --json` gives them `"decode_tok_s": null` (the
+  server's figure stays in `decode_tok_s_by_device`). `/metrics` is unchanged.
+- **After a supervised crash with no Eager or preload model Ready, the respawn log says so** ("no restorable (Eager
+  or preload) model was Ready; on-demand models load on their next request") instead of "had not finished its
+  preload". Which models are restored is unchanged.
+- **Mistral Small 3.x native tool calls are recognised.** The detokenizer drops Mistral's `[TOOL_CALLS]` marker, so
+  calls arrive as bare `name{json}`, often after a sentence of prose. Every `name{json}` whose name is one of the
+  request's tools, written as a word of its own (not glued to a preceding letter, digit or `_`), is now a call,
+  anywhere in the reply and several in a row; the rest of the text is `content`. Any other name stays text, also one
+  that merely ends in a tool's name (`mark_finish` is not `finish`).
+- **Tool-call arguments in the conversation history work as a mapping in text-generation chat templates** when the
+  client sent them as a JSON-object string (the OpenAI wire form). Templates that iterate them (`arguments|items`,
+  Qwen3.5/3.6) no longer fail with a 400 on a turn after a tool call; a template that prints them as they are
+  (gpt-oss) still gets the client's exact string. Arguments that are not a JSON object are passed as sent. The
+  same holds for an `arguments` sent at the top level of a call without a `function` wrapper: it is now a mapping
+  too, where it used to reach the template as a plain string.
+- **Empty tool-call arguments in the conversation history (`""` or only JSON whitespace) work as an empty mapping**
+  in those templates (Qwen3.5/3.6 `arguments|items`, Qwen3-Coder) instead of failing with a 400; printed as they
+  are, they are still the client's string. An empty `arguments` now behaves as an empty mapping in templates: it is
+  false in an `if` (a whitespace-only one used to be true) and is not equal to `""`.
+- **A text-generation chat template that treats history tool-call arguments as a string** (for example joining them
+  to text with `+`) is rendered once more with the arguments exactly as the client sent them, and the server logs
+  one warning per model naming it. Any other template error is reported as before.
+- **`content: null` (or no `content`) is accepted for every role on text-generation models**; the template gets
+  `""`. Text-part arrays are joined for every role, `tool` included.
+- **A tool without `description` or `parameters` no longer breaks a chat template**: it gets `""` and `{}` before
+  rendering, on text-generation and vision models alike.
+- **Qwen XML tool calls (Qwen3-Coder, Qwen3.5/3.6):** a declared parameter written as `<NAME>value</NAME>` instead of
+  `<parameter=NAME>` is accepted (only at the top level of the call; an unclosed one runs to `</function>` when no
+  other parameter follows). A call that lacks a required parameter is no longer returned with silent `{}`
+  arguments: the reply's text comes back as `content` with `finish_reason` `stop`, and the server logs a warning
+  naming the tool and the missing parameters. A Python-style container value may use JSON's `\/`, and `nullable` on
+  an `anyOf`/`oneOf` member now counts.
+- **Generated tool-call ids differ between requests** (still `call_` + 8 hex); the same call in two requests used
+  to get the same id, so a conversation history could hold duplicate ids.
+- **A vision model's chat template refusal on a stream is a `400` before the stream starts.** A template that
+  rejects the messages with its own `raise_exception` (for example "System message must be at the beginning") used
+  to arrive after the `200` as an SSE error frame typed `server_error`; when RustedVINO can confirm GenAI renders
+  the same template, the server now renders a vision request's template once itself and answers `400`
+  `invalid_request_error`, code `template_rejected`, in both stream modes. It confirms that at load time: the
+  template it uses is exactly the `chat_template` in the model's `openvino_tokenizer.xml`, and the model directory
+  has no `chat_template.json` and no `processor_config.json` holding a `chat_template` (other sources OpenVINO GenAI
+  reads; a `processor_config.json` that cannot be read as JSON counts as holding one, and one with image-processor
+  settings only does not). One INFO line per vision load says whether the check is on (`template_preflight`) and
+  why. Otherwise, and with a
+  `chat_template` override (GenAI renders the model directory's template), the refusal still comes from GenAI: on
+  a stream as an error frame after the `200`, now typed `invalid_request_error`, not `server_error`. On text models
+  the same refusal's `400` now carries `code: template_rejected`.
+- **A vision request with no `user` message is a `400`** `invalid_request_error`, code `missing_user_message`, in
+  both stream modes, instead of a `500` (non-streaming) or an error frame after the `200` (streaming). A forcing
+  `tool_choice` adds its own `user` turn to such a history, so that request is still served.
+- **Bielik's reasoning reaches `reasoning_content`.** Bielik marks `<think>` / `</think>` and `<tool_call>` /
+  `</tool_call>` as special tokens, which the detokenizer dropped, so the thought landed in `content` with no tags
+  (and a `</think>` never closed a prefilled block). New per-model setting `keep_special_tokens` (`"auto"` default,
+  `true`, `false`; written out as `"auto"` in the shipped configs): with it on, the model's output is decoded with
+  special tokens kept and the server removes every special token's text except the reasoning / tool-call markers
+  its parsers read. `"auto"` turns it on when the model's token files mark one of `<think>`, `</think>`,
+  `<tool_call>`, `</tool_call>`, `[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]` as special (Bielik v3.0 / v3.1, Mistral; not LFM2, not
+  Qwen3, gpt-oss or Gemma, whose output is unchanged). The load logs `keep-specials decode resolved`. It applies to
+  `/v1/chat/completions` only (`/v1/completions` keeps the old decode; a Mistral model keeps it too except for a
+  Mistral-template request with tools active). Text, vision and NPU engines honour it: a text engine drops the other
+  special tokens by token id, so text that only looks like one (ordinary tokens) stays; vision and NPU engines strip
+  the special tokens' text, so there such look-alike text is removed too. `/detokenize` is unchanged. A model with
+  `<think>` special and the setting on gets the `<think>` split even when its template does not read
+  `enable_thinking`: Bielik v3.1's reasoning (its template reads `reasoning_effort`) moves from untagged `content`
+  to `reasoning_content` in both stream modes and in tool replies, `usage.completion_tokens_details.reasoning_tokens`
+  goes from 0 to its count, and a `reasoning_effort` arms the strict thinking budget there as on other reasoning
+  models (`low` = 1,024 thinking tokens; a reply that spends it ends `finish_reason: "length"`). The load logs `reasoning_parser auto-detected from keep-specials decode`.
+- **Bielik v3.0 is served with the official SpeakLeash chat template** (`templates/bielik.jinja`, MIT, unmodified;
+  thinking, tools and control-tag escaping) when it has no `chat_template` override; Bielik v3.1 / v3.2 keep their
+  own templates. The load logs `chat template: shipped Bielik v3.0 template`.
+- **Mistral's native tool-call markers are parsed.** With `keep_special_tokens` on (auto for Mistral), a reply of
+  the form `[TOOL_CALLS]name[ARGS]{json}` (one marker per call, several calls after one marker, an optional
+  `[CALL_ID]`, or `[TOOL_CALLS]name{json}` when the tokenizer leaves `[ARGS]` unnamed) becomes `tool_calls`; prose
+  before the first marker stays `content`. The bare `name{json}` rule above still covers a model whose markers are
+  not kept.
+- **Chat templates' `tojson` accepts Hugging Face's keyword arguments** `indent`, `ensure_ascii`, `separators` and
+  `sort_keys`, rendered as Python's `json.dumps` does (the official Bielik template's `tojson(indent=4)` used to
+  refuse a tools request with a `400`). Any other keyword is still an error.
+- **A client that disconnects during a long prefill on a text model frees its slot at the next engine step.** It
+  was noticed only when the request produced text, so a long prompt could hold the slot (and cause `429`s) through
+  hundreds of prefill steps. Vision and NPU models skip a request whose client left while it was queued; their
+  prefill, once started, still cannot be stopped (INTERFACE.md, "Streaming frames").
+- **The stock Bielik-11B-v3.1 chat template works without an override**: `{% generation %}` blocks and
+  `{% break %}`/`{% continue %}` are supported.
+
+### Changed
+- **At most 2 images per request by default** (client-visible). The built-in `max_images_per_request` is now `2`
+  (was `16`), and the shipped `config.example.json` sets `2` (was `4`): a chat request with a third image in its
+  last message, like any request over the limit, is a `400 too_many_images`. Reason: 3 large images in one request
+  got the server killed for lack of memory on a 30 GB UMA laptop, 2 did not (Known issues). An existing config
+  that sets the key keeps its value; one without it gets `2`. **Lower a written-out value** — `4`, as 0.9.1's
+  example and upgrade note advised, or `16` from `fill-config-defaults.py` — to `2` on a box without RAM to spare.
+  A box with RAM to spare may raise it (on 0.9.1, an Arc Pro B70 with 62 GB handled 4). See CONFIG.md
+  `max_images_per_request`.
+- **`rv ps` and `rv list` show the memory a model holds next to its budget.** A new `HELD` column beside `VRAM`
+  (the configured `vram_gb`): the measured device memory of a loaded model with its KV pool
+  (`gpu_memory_estimate_gb`), or, when that was not measured, the weights measured at load plus the booked pool,
+  marked `~`; `-` for a model not loaded or not measured (CPU models). `--json` output is unchanged.
+- **The speech-to-text `language` is checked against the chosen model's own list**, not one fixed list for every
+  model: `/v1/audio/transcriptions`, `/v1/audio/translations` and each realtime turn. A code Whisper knows but the
+  model does not (`yue` on `whisper-base`, `pl` on a `.en` model) is the same `400 invalid_language` (realtime: the
+  turn's `error {stage: "asr"}`), with a message naming the model and pointing to its `languages`. The HTTP check
+  runs before the model is loaded, so a refused request no longer starts an `on_demand` load; on
+  `/v1/audio/translations` it comes before `model_cannot_translate`. Until now `yue` was passed to a v1/v2 model,
+  which has no token for it. An English-only model is now given no language at all, also for `language=en` (OpenVINO
+  GenAI refuses any language for a model that is not multilingual); it transcribes English without one. Each model's
+  list is read from its files; English-only (`.en`) models are still not verified on hardware.
+- **Bielik answers with thinking off by default.** A request to a Bielik model whose template reads
+  `enable_thinking` that sends no `enable_thinking`, no `reasoning_effort` and no thinking budget (and the model has
+  no `thinking_budget_tokens`) renders with `enable_thinking: false`; send `enable_thinking: true` to think. This
+  changes Bielik v3.0 (shipped template); the v3.1 / v3.2 stock template already closes the thinking block. Polish
+  chat UIs get direct answers (574 tokens / 83 s instead of 1,450 / 186 s in the measurement behind this change).
+- **A forcing `tool_choice` (`required` or a named function) is steered in the leading `system` message** (appended
+  after a blank line, or a `system` message inserted at the start), for every model. It used to be a trailing
+  `system` message (text models) or a trailing `user` turn (vision models); templates that accept a system message
+  only first refused the trailing one with a `400`. Because it changes the start of the prompt, a forced turn and
+  the next unforced one each re-prefill the whole history (no prefix-cache reuse on those two turns).
+- **`GET /v1/models` and `GET /v1/admin/models` list models in a fixed order:** chat models (text and vision) first,
+  then the other kinds, each group by id. Before, the order changed from call to call, and a client that takes the
+  first entry as a new chat's default model (Open WebUI) could pick the reranker or the image model.
+- **A tool-call reply cut at `max_tokens` reports `finish_reason` `length`**, not `tool_calls`; the complete calls
+  it parsed are still returned. `tool_calls` now means the model ended its turn on a call. Text the model wrote
+  beside its tool calls is returned in `content` (it was dropped), streaming and non-streaming.
+- **Linux: the crash report on stderr says more about a native crash** (SIGSEGV/SIGBUS/SIGILL/SIGABRT): `si_code` and
+  fault address, thread ID and name, RIP/RSP and whether it was an instruction fetch or a data read/write, the
+  `/proc/self/maps` lines for those addresses and for the return address, then the backtrace as before and an
+  end-of-report line. When the faulting instruction address is not in readable memory (a jump into freed code) the
+  backtrace is skipped, since producing it would crash the report. Engine threads and the async runtime's threads get their own signal stack, so a stack
+  overflow there is reported too.
+- **Chat to a speech-to-text, text-to-speech, image-generation, reranking or decision model is a `400`**
+  `invalid_request_error`, code `unsupported_operation`, naming the kind and the route that serves it (for example
+  "model 'x' is a speech-to-text model — use POST /v1/audio/transcriptions"), as for embedding models. It was a
+  `501` `not_implemented` "not yet served by this build". `/v1/completions` (already a `400` `unsupported_operation`)
+  now names the serving route too. The other routes' wrong-kind refusals (`/v1/embeddings`, the audio, image and
+  rerank routes, `/tokenize`) name the kind in the same words ("a speech-to-text model", not "a Stt model").
+- **A vision request whose prompt leaves too little room for `max_tokens` gets its `400` before device admission**:
+  it no longer waits for (or is refused with a `429` by) the device queue first.
+- **A reply cut off inside the model's reasoning no longer gets invented text.** Non-streaming responses used to
+  put `*(thinking was cut off by max_tokens limit)*` in `content`; `content` is now empty, or the text the model
+  wrote before it opened its reasoning, as on a stream. `finish_reason` is `length` when `max_tokens` cut
+  it off, or `stop` when the model ended inside its reasoning.
+- THIRD-PARTY.md now covers `templates/lfm2.jinja` (derived from the LiquidAI LFM2-24B-A2B chat template, LFM
+  Open License v1.0, modified; in the source tree and the Linux bundle), and names the source of the Bielik test
+  fixture's template (the project author's OpenVINO conversions on Hugging Face).
+- `rv --help` and every subcommand's help fit in 100 columns (a test keeps them there); tests pin the README verb
+  list to the CLI.
+- Dependency versions are now pinned identically for development and release builds: `Cargo.lock` holds the
+  dependency versions the tests ran on, and a bump is a deliberate change to it. `ureq` (pulled in by `ort` at build
+  time) is pinned at 3.3.0.
+
+### Security
+- **Client text can no longer inject the model's control tokens into a chat prompt.** A message containing the
+  model's own special-token strings (`<|im_end|>`, `<|im_start|>system`, …) used to become those control tokens, so a
+  pasted document, RAG chunk or web page could close the user's turn and open a fake system or assistant turn, or
+  forge a `<tool_response>`. Before the chat template renders, every one of the model's added-token strings (special
+  or not: `<tool_call>`, `<tool_response>`, `<think>` count too) in client-supplied text now gets an invisible U+2060
+  WORD JOINER after its first character and is read as plain text: message content of every role, `name`,
+  `tool_call_id`, every string in history tool calls (also JSON-escaped, also an unwrapped `arguments`) and the
+  `tools` schemas, on `/v1/chat/completions` (text, vision, NPU) and realtime voice turns. `<think>`/`</think>` stay
+  as sent in assistant history, so templates still strip replayed thoughts. The model's own template markup is
+  untouched. In the response, a joiner is removed where removing it restores one of the model's token strings (a
+  model quoting a neutralised tag returns the plain tag); any other U+2060 stays. New global setting
+  `neutralize_special_tokens` (default `true`, written out in the shipped configs; `false` restores the old
+  behaviour), counter `rustedvino_special_tokens_neutralized_total{model}` and startup warning
+  `special_tokens_unguarded` (a model whose token strings could not be read; cleared by a later load that reads
+  them; *also raised for a partly built guard — a token file that could not be read, or a matcher that could not be
+  built — and cleared only by a load whose guard is complete*). Realtime voice replies get the same output treatment (text events, spoken text, history), and a stream
+  that fails mid-way still sends its held-back text before the error. A token file that exists but cannot be read,
+  or a matcher that cannot be built, logs a WARN naming the cause. A client-typed GenAI placeholder (`<ov_genai_…`,
+  e.g. `<ov_genai_image_N>`, `<ov_genai_video_N>`) in message content (vision chat requests, realtime turns) is
+  neutralised too, so only the server's own image tags are placeholders; a model quoting one returns it plain.
+  `/v1/completions` and `/tokenize` stay raw by design (INTERFACE.md). Existing configs: run
+  `scripts/fill-config-defaults.py` to write the new setting out.
+- **gpt-oss: harmony tags in client text now render as text instead of a 400.** The gpt-oss template refuses an
+  assistant history message whose content holds `<|channel|>final<|message|>` (or `analysis`); those strings are now
+  neutralised first, so such a request is served and the model reads them as plain text.
+
+### Known issues
+- **gpt-oss: a stop string that also occurs in the harmony channel markup ends the reply before any content.**
+  OpenVINO GenAI matches stop strings on the raw text, markup included, so a stop such as `l` (in `final`) or
+  `assistant` ends generation inside the channel header: empty `content`, `finish_reason: "stop"`. Same in 0.9.1.
+  See INTERFACE.md "`stop`".
+- **A stop string ending in a space or a newline can come back without that whitespace.** When such a stop ends where
+  a token ends, GenAI drops the trailing whitespace and the stop's tokens before the server sees them, so the reply
+  ends with the stop's text before the whitespace (`". "` → `…lake.`). Confirmed on hardware; a stop ending in
+  whitespace in the middle of a token is cut exactly.
+- **A stop string split by a reasoning block inside the answer cuts a non-streaming reply but not a stream** (new in
+  0.9.2, non-streaming only). When the model writes answer text, a `<think>…</think>` block and more answer text, the
+  non-streaming reply joins the answer text around the block before it looks for the stop; the stream looks in each
+  part separately. Stop `abc` on `xab<think>think</think>c tail`: `content` `x` non-streaming, `xabc tail`
+  streaming. Confirmed with the Qwen3 reasoning parser in a test, not seen on hardware. See INTERFACE.md "`stop`".
+- **Several large images in one vision request can get the server killed for lack of memory.** Image-token admission
+  (new in 0.9.2) bounds the prompt, not the vision encoder's host memory. On a 30 GB UMA laptop (Arc 140V),
+  3 images of 2000 × 2000 in one request to qwen3.5-9B were admitted (estimated at about 11,500 image tokens, against an
+  83,442-token prompt limit) and the kernel then killed the server; 0.9.1 the same. 2 such images worked, so
+  `max_images_per_request` now defaults to `2` (shipped configs too; see Changed); `max_image_pixels_per_request`
+  does not prevent it, and a box that raises the count can hit it again. A per-model estimate of the encoder's
+  memory in admission is planned for 0.9.3. See CONFIG.md.
+- **Linux UMA laptops: with `system_ram_budget_gb` unset, a model that fits can be refused after an unload.** The
+  GPU driver keeps the freed pages in a page pool that `MemAvailable` does not count, and the plain live gate
+  (`null`, the default and the shipped `config.example.json`) sees only `MemAvailable`. Set `system_ram_budget_gb`
+  in your own config to turn the credit on: the gate then counts `min(MemAvailable + page pool, budget)` as
+  available and keeps `system_ram_reservation_gb` free out of it (largest load = budget − reservation). No more
+  than `MemTotal`; `MemTotal` minus a few GiB is a reasonable start (e.g. 30.5 GiB laptop: `26.0` with a `2.0`
+  reservation, loads needing up to 24 GB, weights plus KV pool). See CONFIG.md "Linux integrated GPUs". Crediting it without the key is planned.
+  On such a laptop this refusal now says the model does not fit now and to retry later (`Retry-After: 5`).
+- **Chat templates print a boolean as Python's `True` / `False`.** The template engine (minijinja 2.24, the version
+  0.9.1 shipped with) renders a boolean written out directly (`{{ enable_thinking }}`) as `True` / `False`, as
+  Hugging Face's Python Jinja does; older minijinja versions printed `true` / `false`. Templates that only test a
+  boolean (`{% if enable_thinking %}`) or pass it through `tojson` are not affected.
+- **Stop strings on thinking models: a stop sequence that also occurs in the reasoning ends the reply there**, with
+  an empty `content` (as documented in INTERFACE.md "`stop`"). Clients such as Open WebUI that let users set stop
+  sequences then show an empty answer.
+- **A streamed answer can start with whitespace** that the non-streaming reply (trimmed) lacks. With thinking on it
+  is the whitespace that follows the reasoning (a space on Bielik-11B v3.0 and v3.1, two newlines on Qwen3): the
+  stream passes the text after the reasoning on as it comes. A thinking-off stream on Bielik v3.1 starts with a
+  newline every time. Trim leading whitespace from the streamed `content` if it matters.
+- **A vision model's `rustedvino_tokens_generated_total` counts one token too many per reply the server ends at a
+  stop string.** The reply's own `usage` is right. A fix is planned for 0.9.3.
+- **On a shared-memory laptop (Intel integrated GPU) the eviction-grace refusal says "insufficient VRAM right now"**,
+  although the limit there is system memory. The rest of the message (when the models become evictable) is right.
+- **`rv check` / `rv load` name only `total_vram_gb` in their `limit:` line when live free memory refuses the load
+  too**, so "raise to load this model" can mislead: raising `total_vram_gb` alone does not make it fit. The server's
+  message names live free memory; `refused_by` from `/check` and rv's `refused by:` line name both.
+- **Not in this release, although the 0.9.1 notes planned them for 0.9.2:** a realtime barge-in phrase is still acted
+  on only when its own queued turn starts (send `cancel` to stop a reply); `POST /v1/admin/models/add` still accepts
+  unknown top-level fields and logs a WARN naming them.
+- **Carried over from 0.9.1, not re-tested:** on an Intel integrated GPU a `rv resize` shrink refused by the
+  system-RAM check leaves the model unloaded (`resize_not_restored`; reload it with `rv load --kv-cache-gb <size>`);
+  realtime can lose the first word when a client sends very small audio messages (send about 100 ms per message); a
+  worker crash seen once during an eviction on a Lunar Lake laptop; `rv deregister` / `rv save-defaults` without a
+  terminal need `-y`; unloading the reranker can crash on some CPU setups.
+- **gemma-4-E4B-it downloaded from OpenVINO before 2026-11-05 does not load** (`failed to load`; the server log names
+  `ScaledDotProductAttention`). That early export has no attention operation the server's engine can convert; the
+  current export of `OpenVINO/gemma-4-E4B-it-int8-ov` loads and answers image requests. Download it again. A clearer
+  load-time message is planned for 0.9.3.
+- **Bielik v3.0 with thinking on can end its answer with a stray `</think>` in `content`; with thinking off it can
+  still reason, in plain text closed by a bare `</think>`.** A non-streaming reply then carries that reasoning in
+  `reasoning_content` but reports `reasoning_tokens: 0`; a streamed reply sends it, with the `</think>`, in
+  `content`. Model behaviour; a parser fix is planned for 0.9.3.
+- **On Bielik v3.1 / v3.2 `enable_thinking` has no effect:** their stock template reads only `reasoning_effort`.
+  Send `reasoning_effort` (for example `"high"`) to make them think.
+- **The reranker on a GPU is much slower than in 0.9.0.** Since 0.9.1 it scores one document per OpenVINO call to
+  avoid an upstream crash: on an Arc Pro B60, 20 short documents take about 0.24 s instead of 0.02 s (on a CPU the
+  cost is small). Batching when it is safe is planned for 0.9.3.
+- Known issues listed in the
+  [v0.9.1 release notes](https://github.com/Jermalk/rustedvino-oe/releases/tag/v0.9.1) that this changelog does not
+  name as fixed are not addressed by this release.
+
 ## [0.9.1] — 2026-11-25
 
 ### Upgrade notes from 0.9.0

@@ -375,6 +375,43 @@ pub(crate) fn read_model_type(model_dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// r092-sp (W8 (2)): the official `SpeakLeash` Bielik v3.0 advanced chat template (bielik-tools
+/// `tools/bielik_advanced_chat_template.jinja`, MIT, sha256 `8c6f17d9…f54efd78c`), shipped as
+/// `templates/bielik.jinja` and compiled in for the auto-selection below.
+pub(crate) const BIELIK_V30_TEMPLATE: &str = include_str!("../../templates/bielik.jinja");
+
+/// r092-sp: whether the model in `model_dir`, whose own chat template is `own_template`, is a
+/// Bielik **v3.0-family** model that gets [`BIELIK_V30_TEMPLATE`] in place of its own:
+/// - its token files mark Bielik's tool and thinking tokens special — `<|function_list|>`,
+///   `<|function_call|>` and `<think>` all `"special": true`
+///   ([`crate::keep_specials::SpecialTokenFacts`]); and
+/// - its own template reads neither `enable_thinking` nor `reasoning_effort` (v3.0 ships the
+///   one-line `ChatML` template; v3.1 / v3.2 ship their own thinking-aware template, kept).
+///
+/// A configured `chat_template` override is applied before this is asked (it always wins).
+pub(crate) fn is_bielik_v30_family(model_dir: &Path, own_template: &str) -> bool {
+    if own_template.contains("enable_thinking") || own_template.contains("reasoning_effort") {
+        return false;
+    }
+    is_bielik(model_dir)
+}
+
+/// r092-sp: a Bielik v3 model by its token files: `<|function_list|>`, `<|function_call|>` and
+/// `<think>` all special added tokens (no other local model has the first two).
+pub(crate) fn is_bielik(model_dir: &Path) -> bool {
+    let facts = crate::keep_specials::SpecialTokenFacts::read(model_dir);
+    ["<|function_list|>", "<|function_call|>", "<think>"]
+        .iter()
+        .all(|t| facts.specials.iter().any(|s| s == t))
+}
+
+/// r092-sp (design (c)): whether the model gets thinking off by default — a Bielik model
+/// ([`is_bielik`]) whose effective `template` honours `enable_thinking` (the shipped v3.0
+/// template, the v3.1 / v3.2 own templates).
+pub(crate) fn bielik_thinking_off(model_dir: &Path, template: &str) -> bool {
+    template_hints_thinking(template) && is_bielik(model_dir)
+}
+
 /// Returns `true` when the chat template hints that this model emits
 /// `<think>…</think>` reasoning blocks.
 ///
@@ -715,11 +752,348 @@ pub(crate) fn read_chat_template_override(
     })
 }
 
+/// The model-directory files `OpenVINO GenAI` reads a chat template from that `RustedVINO` does not
+/// (its order, `tokenizer.hpp`: `tokenizer_config.json` < `processor_config.json` <
+/// `chat_template.json` < the tokenizer's `rt_info`). With one in play, which template `GenAI`
+/// ends up with is not confirmed here. `chat_template.json` counts by its presence;
+/// `processor_config.json` only when it holds a `chat_template` key or cannot be read as a JSON
+/// object (r092-f2, owner refinement): most vision models ship one for the image
+/// processor alone.
+const CHAT_TEMPLATE_JSON: &str = "chat_template.json";
+/// See [`CHAT_TEMPLATE_JSON`].
+const PROCESSOR_CONFIG_JSON: &str = "processor_config.json";
+
+/// Largest `openvino_tokenizer.xml` read for its `rt_info` (a tokenizer IR is tens of KiB; its
+/// weights are in the `.bin`).
+const TOKENIZER_XML_MAX_BYTES: u64 = 16 << 20;
+
+/// Largest `processor_config.json` read (they are a few KiB); a bigger one counts as unreadable.
+const PROCESSOR_CONFIG_MAX_BYTES: u64 = 1 << 20;
+
+/// The outcome of the vision template check ([`genai_template_check`]): whether the chat handler's
+/// pre-flight render may run (`Confirmed` only), and why not. Logged once per vision load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GenaiTemplateCheck {
+    /// The template is the tokenizer's `rt_info` one and no other `GenAI` source is in play.
+    Confirmed,
+    /// The model directory has a `chat_template.json`.
+    ChatTemplateJson,
+    /// `processor_config.json` holds a `chat_template` key.
+    ProcessorTemplate,
+    /// `processor_config.json` exists but cannot be read as a JSON object (fail closed).
+    ProcessorUnreadable,
+    /// Whether one of those files exists could not be told (an I/O error; fail closed).
+    FileCheckFailed,
+    /// `openvino_tokenizer.xml` is missing, too large, unreadable, or has no single readable
+    /// model-level `chat_template`.
+    RtInfoUnreadable,
+    /// The `rt_info` template differs from the one `RustedVINO` loaded.
+    RtInfoDiffers,
+}
+
+impl GenaiTemplateCheck {
+    /// Whether the pre-flight render may run.
+    pub(crate) fn confirmed(self) -> bool {
+        self == Self::Confirmed
+    }
+
+    /// One phrase for the load's INFO line.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Confirmed => "the template is the tokenizer's rt_info template GenAI renders",
+            Self::ChatTemplateJson => "chat_template.json is present (GenAI may render it)",
+            Self::ProcessorTemplate => {
+                "processor_config.json holds a chat_template (GenAI may render it)"
+            }
+            Self::ProcessorUnreadable => "processor_config.json cannot be read as a JSON object",
+            Self::FileCheckFailed => "a template file's presence could not be checked",
+            Self::RtInfoUnreadable => {
+                "openvino_tokenizer.xml has no readable rt_info chat_template"
+            }
+            Self::RtInfoDiffers => "the rt_info template differs from the loaded one",
+        }
+    }
+}
+
+/// Whether `RustedVINO` can confirm that `OpenVINO GenAI` renders `template` for this vision model
+/// (r092-rcA R1, owner ruling): no other `GenAI` template source is in play (see
+/// [`CHAT_TEMPLATE_JSON`]) and `template` is exactly the `chat_template` in the `rt_info` of its
+/// `openvino_tokenizer.xml` — the source `GenAI` ranks last, so it wins. Anything else (no such
+/// entry, an unreadable or unexpected XML, a different text, a file check that fails) is not
+/// confirmed. Not covered: `GenAI`'s own swap of a template it knows to be unsupported for a
+/// simplified one. Blocking file I/O.
+pub(crate) fn genai_template_check(model_dir: &Path, template: &str) -> GenaiTemplateCheck {
+    match model_dir.join(CHAT_TEMPLATE_JSON).try_exists() {
+        Ok(false) => {}
+        Ok(true) => return GenaiTemplateCheck::ChatTemplateJson,
+        Err(_) => return GenaiTemplateCheck::FileCheckFailed,
+    }
+    let processor = model_dir.join(PROCESSOR_CONFIG_JSON);
+    match processor.try_exists() {
+        Ok(false) => {}
+        Ok(true) => {
+            if let Some(blocking) = processor_config_check(&processor) {
+                return blocking;
+            }
+        }
+        Err(_) => return GenaiTemplateCheck::FileCheckFailed,
+    }
+    let path = model_dir.join("openvino_tokenizer.xml");
+    let fits = std::fs::metadata(&path).is_ok_and(|m| m.len() <= TOKENIZER_XML_MAX_BYTES);
+    if !fits {
+        return GenaiTemplateCheck::RtInfoUnreadable;
+    }
+    match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|xml| rt_info_chat_template(&xml))
+    {
+        None => GenaiTemplateCheck::RtInfoUnreadable,
+        Some(t) if t == template => GenaiTemplateCheck::Confirmed,
+        Some(_) => GenaiTemplateCheck::RtInfoDiffers,
+    }
+}
+
+/// An existing `processor_config.json`: `None` when it is a JSON object without a `chat_template`
+/// key (any value, `null` included, counts as a key), else why the pre-flight is skipped.
+fn processor_config_check(path: &Path) -> Option<GenaiTemplateCheck> {
+    let fits = std::fs::metadata(path).is_ok_and(|m| m.len() <= PROCESSOR_CONFIG_MAX_BYTES);
+    let parsed = fits
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    match parsed {
+        Some(serde_json::Value::Object(map)) => map
+            .contains_key("chat_template")
+            .then_some(GenaiTemplateCheck::ProcessorTemplate),
+        _ => Some(GenaiTemplateCheck::ProcessorUnreadable),
+    }
+}
+
+/// [`genai_template_check`] as a yes/no.
+#[cfg(test)]
+pub(crate) fn genai_renders_this_template(model_dir: &Path, template: &str) -> bool {
+    genai_template_check(model_dir, template).confirmed()
+}
+
+/// The `chat_template` of an `OpenVINO` IR's model-level `rt_info`, as `openvino_tokenizers` writes
+/// it: an element `<chat_template value="…" />` in the `<rt_info>` after `</edges>`, the text in
+/// the `value` attribute, XML-escaped (`&#10;` for a newline, `&lt;`, `&quot;`, …). `None` when it
+/// is missing, appears more than once, or holds anything this scan does not decode exactly (an
+/// unknown entity, a raw newline or tab — which an XML parser would turn into a space — or `<`).
+fn rt_info_chat_template(xml: &str) -> Option<String> {
+    const OPEN: &str = "<chat_template value=\"";
+    let after_edges = &xml[xml.rfind("</edges>")?..];
+    let start = after_edges.find("<rt_info>")?;
+    let section = &after_edges[start..];
+    let section = &section[..section.find("</rt_info>")?];
+    let at = section.find(OPEN)?;
+    if section[at + OPEN.len()..].contains(OPEN) {
+        return None;
+    }
+    let raw = &section[at + OPEN.len()..];
+    let raw = &raw[..raw.find('"')?];
+    if raw.contains(['\n', '\r', '\t', '<']) {
+        return None;
+    }
+    xml_unescape(raw)
+}
+
+/// Decode the five XML entities and numeric character references; `None` on anything else.
+fn xml_unescape(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp + 1..];
+        let semi = tail.find(';')?;
+        let entity = &tail[..semi];
+        let ch = match entity {
+            "lt" => '<',
+            "gt" => '>',
+            "amp" => '&',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let code = if let Some(hex) = entity.strip_prefix("#x") {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    entity.strip_prefix('#')?.parse::<u32>().ok()?
+                };
+                char::from_u32(code)?
+            }
+        };
+        out.push(ch);
+        rest = &tail[semi + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// A minimal tokenizer IR: one layer `rt_info` (must be ignored) and the model-level one.
+    fn tokenizer_xml(value: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?>\n<net name=\"tokenizer\" version=\"11\">\n\t<layers>\n\
+             \t\t<layer id=\"0\"><rt_info><chat_template value=\"layer\" /></rt_info></layer>\n\
+             \t</layers>\n\t<edges>\n\t\t<edge from-layer=\"0\" />\n\t</edges>\n\t<rt_info>\n\t\t<add_attention_mask value=\"True\" />\n\
+             \t\t<chat_template value=\"{value}\" />\n\t\t<eos_token_id value=\"1\" />\n\
+             \t</rt_info>\n</net>\n"
+        )
+    }
+
+    fn model_dir_with(xml: Option<&str>, extra: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(x) = xml {
+            std::fs::write(dir.path().join("openvino_tokenizer.xml"), x).unwrap();
+        }
+        for f in extra {
+            std::fs::write(dir.path().join(f), "{}").unwrap();
+        }
+        dir
+    }
+
+    const ESCAPED: &str = "{%- if tools %}&#10;  {{- '&lt;|im_start|>system' }}&#10;\
+                           {{ &quot;a&quot; ~ &apos;b&apos; ~ 'c&amp;d' ~ '&#x41;' }}";
+    const DECODED: &str = "{%- if tools %}\n  {{- '<|im_start|>system' }}\n\
+                           {{ \"a\" ~ 'b' ~ 'c&d' ~ 'A' }}";
+
+    /// r092-rcA R1: the pre-flight runs only when the template is the tokenizer's `rt_info` one and
+    /// no GenAI-only template file is present; an unreadable or odd XML skips it.
+    #[test]
+    fn genai_template_confirmation() {
+        let dir = model_dir_with(Some(&tokenizer_xml(ESCAPED)), &[]);
+        assert!(
+            genai_renders_this_template(dir.path(), DECODED),
+            "equal texts"
+        );
+        assert!(
+            !genai_renders_this_template(dir.path(), "other"),
+            "different texts"
+        );
+        // chat_template.json skips by its presence (any content).
+        let dir = model_dir_with(Some(&tokenizer_xml(ESCAPED)), &[CHAT_TEMPLATE_JSON]);
+        assert_eq!(
+            genai_template_check(dir.path(), DECODED),
+            GenaiTemplateCheck::ChatTemplateJson
+        );
+        assert_eq!(
+            genai_template_check(dir.path(), "other"),
+            GenaiTemplateCheck::ChatTemplateJson
+        );
+        assert_eq!(
+            genai_template_check(model_dir_with(None, &[]).path(), DECODED),
+            GenaiTemplateCheck::RtInfoUnreadable
+        );
+        assert_eq!(
+            genai_template_check(
+                model_dir_with(Some(&tokenizer_xml(ESCAPED)), &[]).path(),
+                "x"
+            ),
+            GenaiTemplateCheck::RtInfoDiffers
+        );
+    }
+
+    /// r092-f2 D4 refinement: `processor_config.json` skips the pre-flight only when it holds a
+    /// `chat_template` key (any value) or cannot be read as a JSON object; an image-processor-only
+    /// file (the fleet's gemma-4 / qwen3.5 / qwen3.6 shape) leaves it on.
+    #[test]
+    fn processor_config_skips_the_preflight_only_with_a_template_or_when_unreadable() {
+        use GenaiTemplateCheck::{Confirmed, ProcessorTemplate, ProcessorUnreadable};
+        let cases: [(&[u8], GenaiTemplateCheck); 7] = [
+            (
+                br#"{"image_processor_type": "Gemma3ImageProcessor", "size": {"height": 896}}"#,
+                Confirmed,
+            ),
+            (b"{}", Confirmed),
+            (br#"{"chat_template": "{{ messages }}"}"#, ProcessorTemplate),
+            (br#"{"chat_template": null}"#, ProcessorTemplate),
+            (b"{ not json", ProcessorUnreadable),
+            (b"[1, 2]", ProcessorUnreadable),
+            (&[0xff, 0xfe, 0x00], ProcessorUnreadable),
+        ];
+        for (content, want) in cases {
+            let dir = model_dir_with(Some(&tokenizer_xml(ESCAPED)), &[]);
+            std::fs::write(dir.path().join(PROCESSOR_CONFIG_JSON), content).unwrap();
+            assert_eq!(
+                genai_template_check(dir.path(), DECODED),
+                want,
+                "{}",
+                String::from_utf8_lossy(content)
+            );
+        }
+        // A key nested deeper is not GenAI's top-level key: the pre-flight stays on.
+        let dir = model_dir_with(Some(&tokenizer_xml(ESCAPED)), &[]);
+        std::fs::write(
+            dir.path().join(PROCESSOR_CONFIG_JSON),
+            br#"{"processor": {"chat_template": "x"}}"#,
+        )
+        .unwrap();
+        assert!(genai_renders_this_template(dir.path(), DECODED));
+        // A too-large file is unreadable (fail closed).
+        let big = format!(
+            "{{\"pad\": \"{}\"}}",
+            "a".repeat(usize::try_from(PROCESSOR_CONFIG_MAX_BYTES).unwrap())
+        );
+        std::fs::write(dir.path().join(PROCESSOR_CONFIG_JSON), big).unwrap();
+        assert_eq!(
+            genai_template_check(dir.path(), DECODED),
+            ProcessorUnreadable
+        );
+    }
+
+    /// r092-rcA N3: a presence check that fails (here: a directory without search permission)
+    /// skips the pre-flight rather than reading the file as absent (`Path::exists` would).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_presence_check_skips_the_preflight() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = model_dir_with(Some(&tokenizer_xml(ESCAPED)), &[]);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root (or a capability) reads through the mode bits; then there is nothing to test.
+        let probe = dir.path().join(CHAT_TEMPLATE_JSON).try_exists();
+        let got = genai_template_check(dir.path(), DECODED);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if probe.is_err() {
+            assert_eq!(got, GenaiTemplateCheck::FileCheckFailed);
+        }
+    }
+
+    #[test]
+    fn genai_template_confirmation_rejects_odd_xml() {
+        // Unreadable: no file, not UTF-8, no model-level rt_info, an unknown entity, a raw
+        // newline, two entries, no entry.
+        let missing = model_dir_with(None, &[]);
+        assert!(!genai_renders_this_template(missing.path(), DECODED));
+        let binary = tempfile::tempdir().unwrap();
+        std::fs::write(
+            binary.path().join("openvino_tokenizer.xml"),
+            [0xff, 0xfe, 0x00],
+        )
+        .unwrap();
+        assert!(!genai_renders_this_template(binary.path(), DECODED));
+        let no_edges = tokenizer_xml(ESCAPED).replace("</edges>", "");
+        let two = tokenizer_xml(ESCAPED).replace(
+            "<eos_token_id",
+            &format!("<chat_template value=\"{ESCAPED}\" /><eos_token_id"),
+        );
+        for bad in [
+            no_edges,
+            tokenizer_xml("a &nbsp; b"),
+            tokenizer_xml("a\nb"),
+            two,
+            tokenizer_xml(ESCAPED).replace("chat_template value", "other_key value"),
+        ] {
+            let dir = model_dir_with(Some(&bad), &[]);
+            assert!(!genai_renders_this_template(dir.path(), DECODED), "{bad}");
+        }
+        assert_eq!(xml_unescape(ESCAPED).as_deref(), Some(DECODED));
+        assert_eq!(xml_unescape("a & b"), None);
+    }
 
     /// D-07: a gpt-oss model added without an explicit `reasoning_parser` must get the harmony
     /// parser; without it the raw `analysis…assistantfinal…` text lands in `content`. Qwen3-style

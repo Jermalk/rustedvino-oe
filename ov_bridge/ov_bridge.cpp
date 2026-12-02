@@ -41,6 +41,7 @@
 #include <sstream>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <filesystem>
 #include <fstream>
 
@@ -49,6 +50,7 @@
 // scheduler_config (and, transitively, the visual_language tree the CB header
 // hard-includes). Vendored at tag 2026.1.0.0 to match the wheel ABI.
 #include "openvino/genai/continuous_batching_pipeline.hpp"
+#include "openvino/genai/text_streamer.hpp"
 // Required for ov_device_available(): ov::Core::get_available_devices().
 #include "openvino/runtime/core.hpp"
 // ov::hint::kv_cache_precision + ov::element types for the KV_CACHE_PRECISION
@@ -402,7 +404,17 @@ struct OvCbReqState {
     // per-step-local counter: that would silently drop a token's count on
     // any step where its text isn't emittable yet.
     size_t                      pending_new_tokens = 0;
+    // r092-sp: decode with skip_special_tokens(false) (OvGenParams::keep_special_tokens).
+    bool                        keep_specials = false;
 };
+
+/// r092-sp: the detokenization params for a keep-specials request (special tokens kept in
+/// the text; the Rust engine thread removes every one but the family markers).
+static ov::AnyMap keep_specials_params() {
+    ov::AnyMap m;
+    m.emplace(ov::genai::skip_special_tokens(false));
+    return m;
+}
 
 /// Size of the detokenizer's vocabulary, or 0 when it has none. `get_vocab_vector()` THROWS (it
 /// does not return an empty vector) for a detokenizer without a `VocabDecoder` op, which is what
@@ -423,6 +435,9 @@ struct OvCbEngine {
     ov::genai::Tokenizer                       tok;
     std::unordered_map<uint64_t, OvCbReqState> requests;
     size_t                                     vocab_size = 0;   // 0 = unknown, see above
+    // r092-sp R3: ids a keep-specials request drops before its decode (every special token but
+    // the family markers; ov_cb_set_drop_ids). Empty = keep every special token's text.
+    std::unordered_set<int64_t>                drop_ids;
 
     OvCbEngine(const std::string& model_path,
                const ov::genai::SchedulerConfig& sched,
@@ -461,6 +476,10 @@ struct OvGenParams {
                                        // (speculative-decoding plan) — never insert
                                        // mid-struct: the size-only drift guard cannot
                                        // catch same-size field reordering.
+    size_t      keep_special_tokens;   // r092-sp: 1 = decode with skip_special_tokens(false)
+                                       // (CB request decode; VLM/NPU TextStreamer); 0 = the
+                                       // detokenizer default (skip). APPENDED, size_t so the
+                                       // struct has no tail padding to drift in.
 };
 
 // Apply the G1 structured-output (JSON Schema) constraint to a GenerationConfig
@@ -523,6 +542,20 @@ static void build_gen_config(ov::genai::GenerationConfig& cfg,
         if (params->stop_strings && params->stop_strings[i]) {
             cfg.stop_strings.insert(std::string(params->stop_strings[i]));
         }
+    }
+    // r092-rcB D1: GenAI matches stop strings on its decoded token text, token-granular;
+    // with this flag false it drops the tokens it attributes to the stop, so a stop ending
+    // inside a token was kept and one starting a token dropped the whole token. True makes
+    // GenAI keep the tokens up to the one that completed its match (it still ends generation
+    // there), and the Rust handler (`src/stop_trim.rs`) cuts the text right before the stop,
+    // character-exact, ending the reply at once even where GenAI did not match. Not exact in
+    // GenAI itself (r092-rcB review P2, read from upstream source, unconfirmed live): its
+    // matcher trims trailing ' ' / '\n' at a stop, so a stop that ends in a space or newline
+    // may end generation one step off from the server's cut. Every engine that takes `stop`
+    // (CB text, NPU LLMPipeline, VLM) builds its config here; empty and NUL-containing stops
+    // never reach it (`parse_stop`, r092-rcB R2).
+    if (!cfg.stop_strings.empty()) {
+        cfg.include_stop_str_in_output = true;
     }
     apply_structured_output(cfg, params);
     // Speculative decoding: >0 marks this request "assisted" — required (and
@@ -610,7 +643,15 @@ int ov_pipeline_generate(
             cfg.eos_token_id = model_cfg.eos_token_id;
         }
 
-        auto result = pipe->generate(std::string(prompt), cfg, streamer_fn);
+        // r092-sp: keep-specials → an explicit TextStreamer with skip_special_tokens(false)
+        // (the plain lambda is wrapped in a default TextStreamer by GenAI itself, so the off
+        // path is unchanged).
+        ov::genai::StreamerVariant streamer = streamer_fn;
+        if (params->keep_special_tokens != 0) {
+            streamer = std::make_shared<ov::genai::TextStreamer>(
+                pipe->get_tokenizer(), streamer_fn, keep_specials_params());
+        }
+        auto result = pipe->generate(std::string(prompt), cfg, streamer);
 
         // Finish reason from the pipeline's own token count, same rule as
         // ov_vlm_generate: generated >= budget → LENGTH, else STOP.
@@ -842,7 +883,9 @@ int ov_cb_add_request(OvCbHandle         handle,
 
         ov::genai::GenerationHandle h =
             eng->pipe.add_request(request_id, std::string(prompt), cfg);
-        eng->requests.emplace(request_id, OvCbReqState{std::move(h), {}, 0});
+        OvCbReqState st{std::move(h), {}, 0};
+        st.keep_specials = params->keep_special_tokens != 0;
+        eng->requests.emplace(request_id, std::move(st));
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -886,7 +929,9 @@ int ov_cb_add_request_ids(OvCbHandle         handle,
 
         ov::genai::GenerationHandle h =
             eng->pipe.add_request(request_id, input_ids, cfg);
-        eng->requests.emplace(request_id, OvCbReqState{std::move(h), {}, 0});
+        OvCbReqState st{std::move(h), {}, 0};
+        st.keep_specials = params->keep_special_tokens != 0;
+        eng->requests.emplace(request_id, std::move(st));
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -895,6 +940,22 @@ int ov_cb_add_request_ids(OvCbHandle         handle,
         set_error("unknown exception in ov_cb_add_request_ids");
         return -1;
     }
+}
+
+/// r092-sp R3: set the ids a keep-specials request drops before its decode (replaces the set;
+/// count 0 clears it). Applies to requests decoded after the call. Returns 0, -1 on NULL handle
+/// or on a NULL ids pointer with a non-zero count.
+int ov_cb_set_drop_ids(OvCbHandle handle, const int64_t* ids, size_t count) {
+    if (!handle || (!ids && count != 0)) {
+        set_error("ov_cb_set_drop_ids: null handle or ids");
+        return -1;
+    }
+    auto* eng = static_cast<OvCbEngine*>(handle);
+    eng->drop_ids.clear();
+    for (size_t i = 0; i < count; ++i) {
+        eng->drop_ids.insert(ids[i]);
+    }
+    return 0;
 }
 
 /// Cancel a live request (e.g. the client disconnected). Stops generation and
@@ -1042,7 +1103,23 @@ int ov_cb_step(OvCbHandle handle, OvCbTokenCallback callback, void* user_data) {
             // emit everything (sequence is whole); otherwise hold a partial char
             // — and hold a still-provisional U+FFFD placeholder too (see
             // strip_trailing_replacement_char).
-            const std::string text = eng->tok.decode(st.all_ids);
+            // r092-sp: a keep-specials request decodes with the special tokens' text kept, minus
+            // the drop ids (R3: every special but the family markers, filtered for the decode
+            // only — counts are unchanged). The filtered list only grows, so the re-decode stays
+            // prefix-stable (probed on Bielik v3.0/v3.1, PND F2 + F4).
+            std::string text;
+            if (st.keep_specials) {
+                std::vector<int64_t> kept;
+                kept.reserve(st.all_ids.size());
+                for (const int64_t id : st.all_ids) {
+                    if (eng->drop_ids.count(id) == 0) {
+                        kept.push_back(id);
+                    }
+                }
+                text = eng->tok.decode(kept, keep_specials_params());
+            } else {
+                text = eng->tok.decode(st.all_ids);
+            }
             const size_t      target =
                 is_final ? text.size()
                          : strip_trailing_replacement_char(text, utf8_safe_len(text));
@@ -1754,7 +1831,13 @@ int ov_vlm_generate(
                 ov::genai::JsonContainer::from_json_string(std::string(extra_context_json))
             );
         }
-        auto result = state->pipe->generate(history, image_tensors, cfg, streamer_fn);
+        // r092-sp: keep-specials → explicit TextStreamer (see ov_pipeline_generate).
+        ov::genai::StreamerVariant streamer = streamer_fn;
+        if (params->keep_special_tokens != 0) {
+            streamer = std::make_shared<ov::genai::TextStreamer>(
+                state->pipe->get_tokenizer(), streamer_fn, keep_specials_params());
+        }
+        auto result = state->pipe->generate(history, image_tensors, cfg, streamer);
         // Finish reason from the pipeline's own token count: generated >= cap
         // means the budget cut the generation → LENGTH. An EOS landing exactly
         // on the final budgeted token also reports LENGTH — the same `>=`
@@ -2550,7 +2633,14 @@ int ov_whisper_generate(
     // Start from the model's own generation config (decoder-start tokens, etc.).
     ov::genai::WhisperGenerationConfig cfg = state->pipe->get_generation_config();
     try {
-        if (language && language[0] != '\0') {
+        // An English-only (`.en`) model has no language tokens, and GenAI asserts "Cannot specify
+        // 'language' for not multilingual model." if one is set. The Rust side already passes no
+        // language for such a model (r092-stt R-1); this guard is defensive. It also skips the NPU
+        // detect branch: there is nothing to detect, and setting its result would hit the same
+        // assertion.
+        if (!cfg.is_multilingual) {
+            // Leave cfg.language unset: the model transcribes English.
+        } else if (language && language[0] != '\0') {
             cfg.language = std::string("<|") + language + "|>";
         } else if (state->is_npu) {
             // See OvWhisperState: detect on the CPU, hand the NPU an explicit language.

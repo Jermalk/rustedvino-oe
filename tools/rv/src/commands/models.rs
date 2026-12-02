@@ -64,6 +64,35 @@ pub(crate) fn mem_cell(device: &str, gb_text: String) -> String {
     }
 }
 
+/// The memory-held cell beside the configured budget (r092-rp item 6): what a loaded model holds
+/// on its device, from the admin fields the server already reports.
+///
+/// - `gpu_memory_estimate_gb` (measured across the load, whole KV pool included) is shown
+///   whenever the server reports it, in any state — it reports it only for a loaded model.
+/// - Else the weights measured at the last load plus the booked KV pool (`vram_measured_mib` +
+///   `kv_pool_mib`, marked `~`), but only for a `ready` model or one that still books a pool
+///   (`kv_pool_mib > 0`): `vram_measured_mib` outlives the load, so for any other state
+///   (`unavailable …` after an unload, `not_loaded`, evicting) it is stale (review m2).
+/// - `-` otherwise, and for a model with no measurement (a CPU model, an unmeasured load, a
+///   non-Linux server).
+pub(crate) fn held_cell(m: &Value) -> String {
+    if let Some(est) = m.get("gpu_memory_estimate_gb").and_then(Value::as_f64) {
+        return format!("{est:.1} GB");
+    }
+    let pool = m.get("kv_pool_mib").and_then(Value::as_u64).unwrap_or(0);
+    if s(m, "state") != "ready" && pool == 0 {
+        return "-".to_owned();
+    }
+    match m.get("vram_measured_mib").and_then(Value::as_u64) {
+        Some(weights) => {
+            #[allow(clippy::cast_precision_loss)] // far below 2^52 MiB
+            let total = weights.saturating_add(pool) as f64 / 1024.0;
+            format!("{total:.1} GB~")
+        }
+        None => "-".to_owned(),
+    }
+}
+
 /// The context-limit cell: `max_prompt_tokens` as a plain number below 10,000,
 /// else rounded thousands with `k`. `*` marks a limit that follows free device
 /// memory (`device_headroom`), `~` an estimate (legacy gate), and a trailing `!` a vision
@@ -161,6 +190,131 @@ fn cell_device(rows: &[Sample], model: &str, admin_device: Option<&str>) -> Opti
         .or_else(|| crate::commands::metrics::sole_loaded_device(rows, model))
 }
 
+/// The manifest `rv-pull` keeps in each model folder it fills (`complete: true` once every file
+/// is verified). rv only reads it; the format belongs to rv-pull.
+pub const PULL_MANIFEST: &str = ".rv-pull.json";
+
+/// For a model folder that `rv-pull` started but did not finish (its manifest is not
+/// `complete: true`, or cannot be read): what to put after `rv pull` to continue it — the repo,
+/// plus `--revision <r>` when the manifest's `requested_revision` is a branch or tag, i.e.
+/// neither `main` nor the folder's own commit (`sha`) (empty when the repo is unknown). `None`
+/// for a finished pull or a folder rv-pull did not make.
+///
+/// A typed branch or tag is repeated because a bare rerun asks for the catalog's pin (or
+/// `main`), which rv-pull refuses when the folder holds another commit. A `main` start and a
+/// full-sha start (a catalog pin, or a typed sha) are left bare: an ordinary interrupted
+/// curated pull continues with the bare command, no 40-character sha is shown that the user
+/// never typed, and when a pin has moved on, rv-pull's refusal names the working command.
+#[must_use]
+pub fn incomplete_pull(folder: &std::path::Path) -> Option<String> {
+    let path = folder.join(PULL_MANIFEST);
+    // Present but unreadable (permissions, a directory, a dangling link) counts as incomplete.
+    std::fs::symlink_metadata(&path).ok()?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let v: Option<Value> = serde_json::from_str(&text).ok();
+    let complete = v
+        .as_ref()
+        .and_then(|v| v.get("complete"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if complete {
+        return None;
+    }
+    let quote = crate::commands::pull::shell_quote;
+    let Some(repo) = v
+        .as_ref()
+        .and_then(|v| v.get("repo"))
+        .and_then(Value::as_str)
+        .filter(|r| quote(r) == *r)
+    else {
+        return Some(String::new());
+    };
+    let field = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str);
+    let sha = field("sha");
+    let revision =
+        field("requested_revision").filter(|r| !r.is_empty() && *r != "main" && Some(*r) != sha);
+    Some(match revision {
+        // Quoted for the shell; a revision with control characters is never echoed.
+        Some(r) if !r.chars().any(char::is_control) => format!("{repo} --revision {}", quote(r)),
+        Some(_) => format!("{repo} --revision <revision>"),
+        None => repo.to_owned(),
+    })
+}
+
+/// The POLICY cell of a registered row, plus the half-pulled mark when its folder is one.
+fn policy_cell(ctx: &Ctx, id: &str, models_path: &std::path::Path) -> String {
+    let mut policy = ctx.policy_flags(id);
+    if let Some(r) = (!id.is_empty())
+        .then(|| incomplete_pull(&models_path.join(id)))
+        .flatten()
+    {
+        if !policy.is_empty() {
+            policy.push_str(", ");
+        }
+        policy.push_str(&incomplete_mark(&r));
+    }
+    policy
+}
+
+/// The `rv list` mark for a half-pulled folder.
+fn incomplete_mark(repo: &str) -> String {
+    let what = if repo.is_empty() { "<name>" } else { repo };
+    format!("incomplete — rerun `rv pull {what}`")
+}
+
+/// `rv list --json`. `on_disk_incomplete`: the `on_disk` folders that are half-pulled.
+fn print_list_json(
+    registered: Option<&Vec<Value>>,
+    disk_dirs: Option<&Vec<String>>,
+    models_path: &std::path::Path,
+) {
+    let half: Option<Vec<&String>> = disk_dirs.map(|ds| {
+        ds.iter()
+            .filter(|d| incomplete_pull(&models_path.join(d)).is_some())
+            .collect()
+    });
+    let v = serde_json::json!({
+        "registered": registered,
+        "on_disk": disk_dirs,
+        "on_disk_incomplete": half,
+    });
+    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// `rv list`'s registered-model table: kind then id ([`order::sort_values`]), POLICY with the
+/// half-pulled mark ([`policy_cell`]).
+fn print_registered(ctx: &Ctx, reg: &[Value], models_path: &std::path::Path) {
+    let st = ctx.style;
+    let mut sorted: Vec<&Value> = reg.iter().collect();
+    order::sort_values(&mut sorted);
+    let rows: Vec<Vec<String>> = sorted
+        .iter()
+        .map(|m| {
+            let id = s(m, "id");
+            let policy = policy_cell(ctx, id, models_path);
+            vec![
+                id.to_owned(),
+                s(m, "state").to_owned(),
+                s(m, "device").to_owned(),
+                mem_cell(s(m, "device"), gb(m, "vram_gb")),
+                held_cell(m),
+                s(m, "kind").to_owned(),
+                policy,
+            ]
+        })
+        .collect();
+    println!("{}", st.bold(&format!("{} model(s) registered", reg.len())));
+    print!(
+        "{}",
+        table(
+            st,
+            &["ID", "STATE", "DEVICE", "VRAM", "HELD", "KIND", "POLICY"],
+            &rows,
+            Some(1)
+        )
+    );
+}
+
 /// Runs `rv list`: the registry (needs an admin key) beside a local scan of
 /// `models_dir` (needs none). Neither alone answers "what is available".
 #[must_use]
@@ -169,13 +323,11 @@ pub fn list(ctx: &Ctx) -> i32 {
     let registered = fetch_admin_models(ctx);
     let disk_dirs = ctx.list_model_dirs();
     let st = ctx.style;
+    let models_path = std::path::Path::new(ctx.res.models_dir.as_deref().unwrap_or(""));
+    let incomplete = |d: &str| incomplete_pull(&models_path.join(d));
 
     if ctx.json {
-        let v = serde_json::json!({
-            "registered": registered,
-            "on_disk": disk_dirs,
-        });
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        print_list_json(registered.as_ref(), disk_dirs.as_ref(), models_path);
         return i32::from(registered.is_none() && disk_dirs.is_none());
     }
 
@@ -186,31 +338,7 @@ pub fn list(ctx: &Ctx) -> i32 {
         .map(|m| s(m, "id"))
         .collect();
     if let Some(reg) = &registered {
-        let mut sorted: Vec<&Value> = reg.iter().collect();
-        order::sort_values(&mut sorted);
-        let rows: Vec<Vec<String>> = sorted
-            .iter()
-            .map(|m| {
-                vec![
-                    s(m, "id").to_owned(),
-                    s(m, "state").to_owned(),
-                    s(m, "device").to_owned(),
-                    mem_cell(s(m, "device"), gb(m, "vram_gb")),
-                    s(m, "kind").to_owned(),
-                    ctx.policy_flags(s(m, "id")),
-                ]
-            })
-            .collect();
-        println!("{}", st.bold(&format!("{} model(s) registered", reg.len())));
-        print!(
-            "{}",
-            table(
-                st,
-                &["ID", "STATE", "DEVICE", "VRAM", "KIND", "POLICY"],
-                &rows,
-                Some(1)
-            )
-        );
+        print_registered(ctx, reg, models_path);
     } else {
         println!(
             "{} registered-model state unavailable (no admin key) — showing on-disk directories \
@@ -221,6 +349,11 @@ pub fn list(ctx: &Ctx) -> i32 {
 
     println!();
     let models_dir = ctx.res.models_dir.as_deref().unwrap_or("");
+    let mark = |d: &str| {
+        incomplete(d).map_or_else(String::new, |r| {
+            format!("  {}", st.yellow(&incomplete_mark(&r)))
+        })
+    };
     if let Some(dirs) = &disk_dirs {
         if registered.is_some() {
             let mut unregistered: Vec<&String> = dirs
@@ -237,7 +370,7 @@ pub fn list(ctx: &Ctx) -> i32 {
                 st.dim(&format!("  ({models_dir})"))
             );
             for d in &unregistered {
-                println!("  {d}");
+                println!("  {d}{}", mark(d));
             }
             if unregistered.is_empty() {
                 println!(
@@ -255,7 +388,7 @@ pub fn list(ctx: &Ctx) -> i32 {
             let mut sorted: Vec<&String> = dirs.iter().collect();
             sorted.sort_by(|a, b| order::cmp_ids(a, b));
             for d in sorted {
-                println!("  {d}");
+                println!("  {d}{}", mark(d));
             }
         }
     } else {
@@ -314,6 +447,7 @@ pub fn ps(ctx: &Ctx) -> i32 {
                 s(m, "device").to_owned(),
                 s(m, "kind").to_owned(),
                 mem_cell(s(m, "device"), gb(m, "vram_gb")),
+                held_cell(m),
                 kv_pool_cell(m),
                 ctx_cell(m),
                 kv_prec_cell(m),
@@ -336,6 +470,7 @@ pub fn ps(ctx: &Ctx) -> i32 {
                 "DEVICE",
                 "KIND",
                 "VRAM",
+                "HELD",
                 "KV POOL",
                 "CTX",
                 "KV PREC",
@@ -364,12 +499,71 @@ pub fn load_cells(rows: &[Sample], model: &str, admin_device: Option<&str>) -> (
 
 #[cfg(test)]
 mod mem_cell_tests {
-    use super::mem_cell;
+    use super::{held_cell, mem_cell};
 
     #[test]
     fn cpu_budget_is_labelled_ram() {
         assert_eq!(mem_cell("CPU", "3.3 GB".into()), "3.3 GB (RAM)");
         assert_eq!(mem_cell("GPU.1", "3.3 GB".into()), "3.3 GB");
+    }
+
+    /// r092-rp item 6: HELD = the measured estimate (pool included); else weights + booked
+    /// pool, marked `~`; `-` when not loaded or not measured. The live examples from the plan:
+    /// qwen3.5-4b budget 4.0 GB holding 9.4 GB, e5 3.5 GB holding 0.55 GB.
+    #[test]
+    fn held_shows_measured_memory_beside_the_budget() {
+        let m = |v: serde_json::Value| held_cell(&v);
+        assert_eq!(
+            m(serde_json::json!({"state": "ready", "vram_gb": 4.0,
+                "gpu_memory_estimate_gb": 9.4, "vram_measured_mib": 3000, "kv_pool_mib": 6000})),
+            "9.4 GB"
+        );
+        assert_eq!(
+            m(serde_json::json!({"state": "ready", "gpu_memory_estimate_gb": 0.55})),
+            "0.6 GB"
+        );
+        assert_eq!(
+            m(
+                serde_json::json!({"state": "ready", "vram_measured_mib": 3072, "kv_pool_mib": 6553})
+            ),
+            "9.4 GB~"
+        );
+        assert_eq!(
+            m(serde_json::json!({"state": "ready", "vram_measured_mib": 512})),
+            "0.5 GB~"
+        );
+        assert_eq!(
+            m(serde_json::json!({"state": "unavailable (gpu_poisoned)",
+                "gpu_memory_estimate_gb": 2.0})),
+            "2.0 GB"
+        );
+        assert_eq!(m(serde_json::json!({"state": "ready"})), "-", "unmeasured");
+        assert_eq!(
+            m(serde_json::json!({"state": "not_loaded", "vram_measured_mib": 3072})),
+            "-",
+            "a stale measurement of an evicted model is not shown"
+        );
+        // Review m2: an unavailable model after its unload keeps a stale `vram_measured_mib`
+        // and books no pool — not shown; one that still books a pool is shown.
+        assert_eq!(
+            m(serde_json::json!({"state": "unavailable (gpu_poisoned)",
+                "vram_measured_mib": 3072, "kv_pool_mib": 0})),
+            "-",
+            "a stale measurement of an unloaded unavailable model is not shown"
+        );
+        assert_eq!(
+            m(serde_json::json!({"state": "unavailable (gpu_poisoned)",
+                "vram_measured_mib": 3072, "kv_pool_mib": 1024})),
+            "4.0 GB~"
+        );
+        // The estimate is shown in any state the server reports it in.
+        for state in ["stalled", "evicting", "loading"] {
+            assert_eq!(
+                m(serde_json::json!({"state": state, "gpu_memory_estimate_gb": 7.25})),
+                "7.2 GB",
+                "{state}"
+            );
+        }
     }
 }
 
@@ -506,5 +700,93 @@ rustedvino_requests_max{model=\"m\",device=\"GPU.0\",kind=\"text_gen\"} 16\n";
         assert_eq!(c("auto", "passthrough"), "auto");
         assert_eq!(kv_prec_cell(&json!({"kv_cache_precision": "i8"})), "i8");
         assert_eq!(kv_prec_cell(&json!({})), "-");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // fixtures: a failed setup should fail the test loudly
+mod pull_mark_tests {
+    use super::{PULL_MANIFEST, incomplete_mark, incomplete_pull};
+
+    #[test]
+    fn half_pulled_folders_are_told_from_finished_and_hand_made_ones() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let f = |name: &str, manifest: Option<&str>| {
+            let p = d.path().join(name);
+            std::fs::create_dir(&p).expect("mkdir");
+            if let Some(m) = manifest {
+                std::fs::write(p.join(PULL_MANIFEST), m).expect("manifest");
+            }
+            p
+        };
+        let half = f("half", Some(r#"{"repo":"o/r","complete":false}"#));
+        let done = f("done", Some(r#"{"repo":"o/r","complete":true}"#));
+        let hand = f("hand", None);
+        let broken = f("broken", Some(""));
+        let odd = f("odd", Some(r#"{"repo":"o/r; rm -rf ~","complete":false}"#));
+        assert_eq!(incomplete_pull(&half).as_deref(), Some("o/r"));
+        assert_eq!(incomplete_pull(&done), None);
+        assert_eq!(incomplete_pull(&hand), None);
+        assert_eq!(incomplete_pull(&broken).as_deref(), Some(""));
+        let unreadable = f("unreadable", None);
+        std::fs::create_dir(unreadable.join(PULL_MANIFEST)).expect("dir as manifest");
+        assert_eq!(
+            incomplete_pull(&unreadable).as_deref(),
+            Some(""),
+            "read error"
+        );
+        assert_eq!(
+            incomplete_pull(&odd).as_deref(),
+            Some(""),
+            "never echo an unsafe repo"
+        );
+        // A pinned (or typed full-sha) start: requested == the folder's sha, the bare command.
+        let pinned = f(
+            "pinned",
+            Some(
+                r#"{"repo":"o/r","requested_revision":"f864c6106efb6c7f7b4ef274a78a98e37210dddd",
+                "sha":"f864c6106efb6c7f7b4ef274a78a98e37210dddd","complete":false}"#,
+            ),
+        );
+        assert_eq!(incomplete_pull(&pinned).as_deref(), Some("o/r"));
+        // A typed branch or tag is repeated.
+        let branch = f(
+            "branch",
+            Some(
+                r#"{"repo":"o/r","requested_revision":"v2",
+                "sha":"f864c6106efb6c7f7b4ef274a78a98e37210dddd","complete":false}"#,
+            ),
+        );
+        assert_eq!(
+            incomplete_pull(&branch).as_deref(),
+            Some("o/r --revision v2")
+        );
+        let main = f(
+            "main",
+            Some(r#"{"repo":"o/r","requested_revision":"main","complete":false}"#),
+        );
+        assert_eq!(incomplete_pull(&main).as_deref(), Some("o/r"));
+        let spaced = f(
+            "spaced",
+            Some(r#"{"repo":"o/r","requested_revision":"v 2","complete":false}"#),
+        );
+        assert_eq!(
+            incomplete_pull(&spaced).as_deref(),
+            Some("o/r --revision 'v 2'")
+        );
+        let nasty = f(
+            "nasty",
+            Some(r#"{"repo":"o/r","requested_revision":"v\u001b[2J","complete":false}"#),
+        );
+        assert_eq!(
+            incomplete_pull(&nasty).as_deref(),
+            Some("o/r --revision <revision>")
+        );
+        assert_eq!(incomplete_mark("o/r"), "incomplete — rerun `rv pull o/r`");
+        assert_eq!(
+            incomplete_mark("o/r --revision v2"),
+            "incomplete — rerun `rv pull o/r --revision v2`"
+        );
+        assert_eq!(incomplete_mark(""), "incomplete — rerun `rv pull <name>`");
     }
 }

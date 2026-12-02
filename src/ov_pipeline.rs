@@ -167,6 +167,8 @@ pub struct NpuGenOutcome {
 pub struct OvPipeline {
     /// Opaque C++ pointer. Non-null after successful `new()`.
     handle: *mut std::ffi::c_void,
+    /// r092-sp: the model's keep-specials output strip (see `OvCbEngine::set_keep_specials`).
+    keep_specials: Option<std::sync::Arc<crate::keep_specials::OutputStrip>>,
 }
 
 // SAFETY: OvPipeline owns the LLMPipeline exclusively. We never give out
@@ -230,7 +232,24 @@ impl OvPipeline {
         }
 
         tracing::info!(model = %model_path, device = %device, max_prompt_len, min_response_len, "OV pipeline loaded");
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            keep_specials: None,
+        })
+    }
+
+    /// r092-sp: turn keep-specials decode on (`Some`) or off for every later generation.
+    pub fn set_keep_specials(
+        &mut self,
+        strip: Option<std::sync::Arc<crate::keep_specials::OutputStrip>>,
+    ) {
+        self.keep_specials = strip;
+    }
+
+    /// r092-sp: the keep-specials output strip, when on.
+    #[must_use]
+    pub fn keep_specials(&self) -> Option<&std::sync::Arc<crate::keep_specials::OutputStrip>> {
+        self.keep_specials.as_ref()
     }
 
     /// Count `text`'s tokens using the pipeline's tokenizer, independent of
@@ -317,18 +336,19 @@ impl OvPipeline {
         // trampoline has the correct signature; user_data points to a valid
         // TokenCbCtx on this stack frame; the three out-params live on this
         // frame — all alive for the (blocking) call duration.
-        let ret = OvCbEngine::with_c_params(params, 0, |c_params| unsafe {
-            ov_pipeline_generate(
-                handle,
-                c_prompt.as_ptr(),
-                c_params,
-                Some(token_trampoline),
-                user_data_ptr,
-                &raw mut finish_code,
-                &raw mut generated_tokens,
-                &raw mut input_tokens,
-            )
-        });
+        let ret =
+            OvCbEngine::with_c_params(params, 0, self.keep_specials.is_some(), |c_params| unsafe {
+                ov_pipeline_generate(
+                    handle,
+                    c_prompt.as_ptr(),
+                    c_params,
+                    Some(token_trampoline),
+                    user_data_ptr,
+                    &raw mut finish_code,
+                    &raw mut generated_tokens,
+                    &raw mut input_tokens,
+                )
+            });
 
         if ret != 0 {
             bail!("ov_pipeline_generate failed: {}", last_error());

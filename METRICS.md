@@ -134,9 +134,9 @@ to `/metrics`. All carry `model`, `device`, `kind`.
 | `rustedvino_requests_max` | gauge | `model`, `device`, `kind` | The model's concurrency cap — the point at which further requests get `429`. Resolved per model (`max_concurrent_streams`, else `max_num_seqs`, else the engine's own default), so different kinds legitimately show different numbers. Reads `0` while unloaded |
 | `rustedvino_requests_waiting` | gauge | `model`, `device`, `kind` | Callers parked at the admission gate, not yet running. This is genuine queue pressure: sustained non-zero with `requests_running == requests_max` means the model is the bottleneck. Accounting differs by engine: most maintain a dedicated waiting counter, but the reranking and image-generation engines derive it as in-flight-minus-one, so for those it is not an independent queue measurement |
 | `rustedvino_requests_total` | counter | `model`, `device`, `kind`, `modality` | Requests **accepted by an engine**. Excludes anything rejected earlier (`404`, `429`, `503`, and the prompt gates below) — so this is not a request-rate metric for the HTTP surface, it is an engine admission count. A VLM splits into `modality="text"` and `modality="multimodal"` on the same engine. **SpeechT5 counts pieces, not HTTP requests:** since 0.9.1 a long `/v1/audio/speech` input is synthesized in pieces of at most 200 characters (the `X-RustedVINO-TTS-Segments` header gives the count), and each piece is one engine request here |
-| `rustedvino_tokens_generated_total` | counter | `model`, `device`, `kind` | Output tokens produced. Incremented by the real per-step token count, so a speculative-decoding step that accepts several draft tokens counts all of them. Only the generation engines (`text_gen`, `vision`) ever increment this; other kinds register the series and leave it at `0` |
+| `rustedvino_tokens_generated_total` | counter | `model`, `device`, `kind` | Output tokens produced. Incremented by the real per-step token count, so a speculative-decoding step that accepts several draft tokens counts all of them. Only the generation engines (`text_gen`, `vision`) ever increment this; other kinds register the series and leave it at `0`. *(since 0.9.2)* When the server ends a reply at a client `stop` string, the tokens the engine generated before it stopped are counted here, on every engine; those after the cut are not in that reply's `usage` |
 | `rustedvino_tokens_per_second` | gauge | `model`, `device`, `kind` | Output throughput; **what it measures depends on the engine.** Text models on a GPU or the CPU (the continuous-batching engine): an exponential moving average of aggregate decode throughput across the live batch, sampled per step — a batch-level figure, not per request, and prompt processing is not in it. Vision (`kind="vision"`) and NPU models: the **last finished request's** output tokens ÷ its end-to-end time, **prompt processing included** — so on a long prompt it reads well below the real generation speed (measured on an i7-11800H CPU: 4.9 tok/s for a 2,029-token prompt against 10.5 tok/s of actual generation). For prompt speed use `rustedvino_prefill_tokens_per_second`. **Not reset on eviction**; see trap 3 above |
-| `rustedvino_prompt_tokens_total` | counter | `model`, `device`, `kind`, `modality` | Prompt tokens of finished generation requests (text, vision, NPU), the engine's own count — the same figure as `usage.prompt_tokens`. A request that ends in an error, or that its client stopped (disconnected, or not reading fast enough) before its end, is not counted, on every engine. A request the server stopped at its thinking budget (`finish_reason: "length"`, see INTERFACE.md "Thinking control") **is** a finished request and is counted, here and in the two series below. *(since 0.9.1)* |
+| `rustedvino_prompt_tokens_total` | counter | `model`, `device`, `kind`, `modality` | Prompt tokens of finished generation requests (text, vision, NPU), the engine's own count — the same figure as `usage.prompt_tokens`. A request that ends in an error, or that its client stopped (disconnected, or not reading fast enough) before its end, is not counted, on every engine. *(since 0.9.2)* A request a client `stop` string ended **is** a finished request and is counted, on every engine: also when the server ended it before the engine's own end (the engine did not match that stop itself), which logs one DEBUG line `reply ended by the server at a client stop string …` (no `client disconnected` line); its counts are those up to the cut. A request the server stopped at its thinking budget (`finish_reason: "length"`, see INTERFACE.md "Thinking control") **is** a finished request and is counted, here and in the two series below. *(since 0.9.1)* |
 | `rustedvino_reasoning_tokens_total` | counter | `model`, `device`, `kind`, `modality` | Reasoning tokens of the same finished requests — the same figure as `usage.completion_tokens_details.reasoning_tokens` (markers included). **Exact on text models, approximate on vision and NPU models** (a tokenizer recount of the reasoning text; see INTERFACE.md "The `usage` object"). Divide by `rustedvino_tokens_generated_total` for the thinking share. *(since 0.9.1)* |
 
 ### Rejection and clamp counters
@@ -153,6 +153,12 @@ counter would tell you nothing about which. None of them appear until the first 
 | `rustedvino_kv_max_tokens_clamped_total` | counter | `model` | A vision request's `max_tokens` was lowered so the prompt and the answer fit the KV pool (exact gate only). The reply ends with `finish_reason: length` when the clamp binds. Action: none per request; a rising rate means clients ask for more output than the pool can hold alongside their prompts, so raise `kv_cache_gb` or shorten prompts |
 | `rustedvino_own_budget_rejected_total` | counter | `model` | On a single-slot model, this request's own `prompt_tokens + max_tokens` cannot fit the KV pool, with nothing else in flight. Action: **do not retry unchanged** — an identical retry fails identically; the client needs a smaller `max_tokens`, or the model needs a bigger pool |
 
+### Client-text safety
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `rustedvino_special_tokens_neutralized_total` | counter | `model` | Occurrences of the model's own special-token strings (`<\|im_end\|>`, `<\|im_start\|>`, …) in client-supplied chat or realtime text that were neutralised before the chat template rendered (`neutralize_special_tokens`, CONFIG.md), so they reached the model as text, not as control tokens. One per occurrence; does not appear until the first one. Action: none per request — a rising rate means a client (or the documents it forwards) carries those strings: an injection attempt, or text that merely quotes them (e.g. a discussion of chat templates). No content is logged *(since 0.9.2)* |
+
 ### Eviction policy
 
 A model with a request running is never evicted by a plain load, unload, deregister or resize;
@@ -164,7 +170,7 @@ first event.
 | `rustedvino_load_refusals_total` | counter | `reason` | A load was refused instead of evicting a busy model (`reason="busy"`: the room it needs is held by models with requests running). A sustained rate means clients are keeping other models busy. Action: **retry when the request ends**, or load with `force` |
 | `rustedvino_eviction_refusals_total` | counter | `reason` | An eviction did not happen. `reason="busy"`: the target has a request running (admin unload, deregister or resize without `force`). `reason="incomplete"`: a forced eviction's engine thread was still running its request at the 30 s join deadline — its memory is released when the thread exits |
 | `rustedvino_forced_evictions_total` | counter | `kind` | An eviction went ahead although requests were running (`force`, or an automatic recovery). The log names the model |
-| `rustedvino_eviction_aborted_requests_total` | counter | `kind` | Requests still running when a forced eviction's drain deadline passed, and aborted |
+| `rustedvino_eviction_aborted_requests_total` | counter | `kind` | Requests still running when a forced eviction's drain deadline passed, and aborted (*(since 0.9.2)* `kind="vision"` requests really stop then, at the next streamed chunk; before, they ran to completion) |
 
 ## Latency
 
@@ -215,7 +221,8 @@ and image requests, whose prefill differs a lot), at the cost of one more label 
 - **NPU engine.** The prompt count is the tokenizer's count of the rendered prompt; the first point is the first
   delivered text chunk.
 - A request whose first token never came (an error, a disconnect before it), or that its client stopped before its
-  end, records no sample.
+  end, records no sample. *(since 0.9.2)* A request a client `stop` string ended records its sample as a finished
+  request, also when the server ended it before the engine's own end.
 
 ## VRAM
 
@@ -316,7 +323,23 @@ the same conditions and also for every pool sized in whole GiB (`kv_pool_blocks`
 gate, or a model without an exact KV layout), whose real size is not known to the byte. A vision model that has admitted requests with images since its last
 load carries `kv_admission_low_confidence: true` and `uncounted_image_admissions: <n>`: image tokens
 are not counted by the context limit yet (the limit saw only the text, so an image-heavy prompt can
-still overflow the pool); `rv ps` / `rv status` mark its CTX cell with a trailing `!`. Both fields
+still overflow the pool); `rv ps` / `rv status` mark its CTX cell with a trailing `!`. *(Since
+0.9.2)* the chat route counts each image against the limit before admission, estimated from its
+header size after the `max_image_pixels` downscale: a Qwen-VL family model by its own
+`preprocessor_config.json` resize rule (patch × merge grid, `min_pixels` / `max_pixels`), a model
+with a fixed count per image (`mm_tokens_per_image`, e.g. Gemma) by that count, an InternVL model
+by its `config.json` tiling (up to `max_dynamic_patch` 448-px tiles plus a thumbnail, 256 tokens a
+tile for InternVL2.5), any other model at one token per 28 × 28 pixels, plus 4 marker tokens per
+image; an over-limit request is a `400 context_length_exceeded` naming the images' share. The Qwen
+rule has been checked against a measured count (one model, within a few percent), and the InternVL
+rule on hardware (InternVL2.5-8B, one image each: exact at 2000 × 2000 and 448 × 448, 256 tokens
+over at 1920 × 1080, the safe side); the Gemma rule follows the model's files, not measured. A model on the generic 28 × 28 estimate
+still raises these two fields (its count is a guess); the others no longer do. The guess has no
+upper cap and is still enforced: a model with a small fixed count per image that the server does not
+recognise (e.g. LLaVA-1.5: 576 tokens an image, 4k context) is charged 5,188 tokens for one
+2000 × 2000 image and gets a `400 context_length_exceeded` that 0.9.1 did not give. The Qwen-VL,
+Gemma (when its files give the count) and InternVL families have their own rules (above) and are
+not on it. Both fields
 are absent until the first such request, and a new load clears them. A model unloaded and loaded again within 20 s therefore shows neither field;
 wait and reload to get one. `server.headroom` of the same response (every caller of the route, keyless servers included) lists
 each discrete GPU's total, what other processes hold, what this process holds, the running

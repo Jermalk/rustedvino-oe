@@ -92,6 +92,13 @@ pub(crate) trait EngineFactory: Send + Sync + 'static {
         None
     }
 
+    /// r092-f2 U9: the prefix-caching setting the last load of `model_id` built its engine with
+    /// ([`applied_prefix_caching`]); `None` when the engine has no such setting (NPU, media and
+    /// embedding kinds) or the factory does not track it (default; test factories may answer).
+    fn prefix_caching_built(&self, _model_id: &str) -> Option<bool> {
+        None
+    }
+
     /// What exact (blocks-first) pool sizing needs for this model: its KV profile and the
     /// precision the engine will be given. `None` = the factory has no such knowledge (test
     /// factories, kinds without a KV cache, no readable `config.json`): the caller sizes the pool
@@ -147,6 +154,22 @@ pub(crate) trait EngineFactory: Send + Sync + 'static {
     /// Record the per-model `kv_cache_precision` override (already normalised: `""` = auto, `i8`,
     /// `u4`, `f16`; `None` = no override) the next load of `model_id` resolves with.
     fn register_kv_precision_hint(&self, _model_id: &str, _value: Option<&'static str>) {}
+
+    /// r092-sp: record the per-model `keep_special_tokens` setting the next load of `model_id`
+    /// resolves (`Auto` removes the hint). Default no-op: test factories decode nothing.
+    fn register_keep_specials_hint(
+        &self,
+        _model_id: &str,
+        _value: crate::keep_specials::KeepSpecialTokens,
+    ) {
+    }
+
+    /// r092-sp fix round: the `keep_special_tokens` setting the next load of `model_id` resolves
+    /// (the registered hint; `Auto` when none). The manager resolves the same setting against the
+    /// same token files for the request path (`KeepDecode`). Default: `Auto`.
+    fn keep_specials_setting(&self, _model_id: &str) -> crate::keep_specials::KeepSpecialTokens {
+        crate::keep_specials::KeepSpecialTokens::Auto
+    }
 
     /// Record a `max_prompt_len` (NPU `MAX_PROMPT_LEN`) hint for `model_id` so
     /// an NPU-routed load compiles its `LLMPipeline` with that ceiling instead
@@ -316,6 +339,10 @@ pub(crate) struct OvEngineFactory {
     /// Per-model `enable_prefix_caching` overrides, keyed by model ID, set via
     /// [`EngineFactory::register_prefix_caching_hint`] before each load.
     pub prefix_caching_overrides: std::sync::RwLock<HashMap<String, bool>>,
+    /// r092-f2 U9: what each model's last load built its engine with
+    /// ([`applied_prefix_caching`]), written by every load before the engine is constructed;
+    /// read through [`EngineFactory::prefix_caching_built`] at the load commit.
+    pub prefix_caching_built: std::sync::RwLock<HashMap<String, Option<bool>>>,
     /// Per-model NPU `MAX_PROMPT_LEN` hints from `max_prompt_len` config.
     /// Keyed by model ID, set via [`register_max_prompt_len_hint`] before each
     /// NPU load so `OvPipeline::new` compiles with the configured ceiling
@@ -351,6 +378,10 @@ pub(crate) struct OvEngineFactory {
     pub kv_warmup: bool,
     /// Per-model `kv_cache_precision` overrides (normalised), set before each load.
     pub kv_precision_overrides: std::sync::RwLock<HashMap<String, &'static str>>,
+    /// r092-sp: per-model `keep_special_tokens` settings other than `"auto"`, set before each
+    /// load ([`EngineFactory::register_keep_specials_hint`]).
+    pub keep_specials_hints:
+        std::sync::RwLock<HashMap<String, crate::keep_specials::KeepSpecialTokens>>,
     /// `Config::kv_precision_pass`: who decides the engines' KV precision.
     pub kv_pass_mode: super::kv_precision::PassMode,
     /// The string each model was last resolved to, by (model path, device): read by the prune
@@ -362,6 +393,19 @@ pub(crate) struct OvEngineFactory {
 }
 
 impl OvEngineFactory {
+    /// r092-sp: resolve the model's `keep_special_tokens` (registered hint, `"auto"` when none)
+    /// against its token files, log the result (INFO) and return the output strip when on.
+    fn keep_specials_for(
+        &self,
+        model_id: &str,
+        model_path: &Path,
+    ) -> Option<std::sync::Arc<crate::keep_specials::OutputStrip>> {
+        let setting = self.keep_specials_setting(model_id);
+        let resolution = crate::keep_specials::resolve(setting, model_path);
+        resolution.log(model_id);
+        resolution.strip
+    }
+
     /// The per-model precision override registered for the model in `model_path` (its leaf
     /// directory name is the model id).
     fn per_model_precision(&self, model_path: &Path) -> Option<&'static str> {
@@ -551,9 +595,14 @@ pub(crate) fn resolve_embedding_device(
 ///
 /// Phase 5.2: three backends share `ModelKind::Tts`.
 ///   Kokoro-82M  — `voices.bin`/`voices-v1.0.bin` in the model dir (pure-Rust ORT;
-///                 ONNX model, no OV IR). `voices.bin` = bincode format
-///                 (mzdk100/kokoro release) — correct. `voices-v1.0.bin` = numpy
-///                 format (thewh1teagle Python pkg) — wrong.
+///                 ONNX model, no OV IR). Only the bincode voice packs of the Rust
+///                 Kokoro release (mzdk100/kokoro, normally `voices.bin`) can be
+///                 read. The `voices-v1.0.bin` of the Python kokoro-onnx package is
+///                 a numpy `.npz`: judged by its content (not its name), a numpy
+///                 voices file is refused here with a message naming the fix, so
+///                 the load fails in the completeness check (404, before any
+///                 eviction, espeak-ng check or ORT session) instead of with a 500
+///                 from the decoder. `voices.bin` wins when both files exist.
 ///   Coqui VITS  — `model.onnx` + `tokens.txt` (character-based, no phonemizer —
 ///                 see the project's internal engineering log for why this replaced an earlier
 ///                 Piper/espeak-ng prototype, GPL-3.0, ruled out on license
@@ -577,6 +626,49 @@ pub(crate) enum TtsBackend {
     SpeechT5,
 }
 
+/// Refuse a Kokoro voices file that is numpy (the Python kokoro-onnx package's `.npz`), judged by
+/// its first bytes ([`crate::pipelines::kokoro::is_numpy_voices`]). Reading only the file's start
+/// here, at detection, puts the refusal in the completeness check that every load runs before
+/// any eviction, the espeak-ng self-check or an ORT session, and in the completeness audit. The
+/// message names the file, not its path: it can reach an inference client. A file that cannot be
+/// read is left to the decoder, which reports the read error as before.
+fn refuse_numpy_voices(model_path: &Path, voices_name: &'static str) -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut header = Vec::with_capacity(crate::pipelines::kokoro::VOICES_MAGIC_LEN);
+    let read = std::fs::File::open(model_path.join(voices_name)).and_then(|f| {
+        f.take(crate::pipelines::kokoro::VOICES_MAGIC_LEN as u64)
+            .read_to_end(&mut header)
+    });
+    if read.is_ok() && crate::pipelines::kokoro::is_numpy_voices(&header) {
+        return Err(NumpyVoices { voices_name }.into());
+    }
+    Ok(())
+}
+
+/// [`detect_tts_backend`]'s refusal of a numpy Kokoro voices file. A type of its own so the
+/// completeness check can tell it from "no backend found": the backend *was* found, and the
+/// message names its own fix (`model_completeness::check_tts`, `files_incomplete_message`).
+#[derive(Debug)]
+pub(crate) struct NumpyVoices {
+    /// The voices file that was read: `voices.bin` or `voices-v1.0.bin`.
+    voices_name: &'static str,
+}
+
+impl std::fmt::Display for NumpyVoices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Kokoro {} is a numpy voices file (the format of the Python kokoro-onnx package's \
+             voices-v1.0.bin); RustedVINO reads only the bincode voices.bin of the Rust Kokoro \
+             release (github.com/mzdk100/kokoro, release V1.0) — {}",
+            self.voices_name,
+            crate::pipelines::kokoro::NUMPY_VOICES_FIX
+        )
+    }
+}
+
+impl std::error::Error for NumpyVoices {}
+
 pub(crate) fn detect_tts_backend(model_path: &Path) -> anyhow::Result<TtsBackend> {
     let voices_name = if model_path.join("voices.bin").is_file() {
         Some("voices.bin")
@@ -586,6 +678,7 @@ pub(crate) fn detect_tts_backend(model_path: &Path) -> anyhow::Result<TtsBackend
         None
     };
     if let Some(voices_name) = voices_name {
+        refuse_numpy_voices(model_path, voices_name)?;
         // Kokoro: pick the smallest available ONNX variant.
         let onnx_name = [
             "kokoro-v1.0.int8.onnx",
@@ -637,6 +730,31 @@ impl EngineFactory for OvEngineFactory {
         };
     }
 
+    fn register_keep_specials_hint(
+        &self,
+        model_id: &str,
+        value: crate::keep_specials::KeepSpecialTokens,
+    ) {
+        let mut hints = self
+            .keep_specials_hints
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if value.is_auto() {
+            hints.remove(model_id);
+        } else {
+            hints.insert(model_id.to_owned(), value);
+        }
+    }
+
+    fn keep_specials_setting(&self, model_id: &str) -> crate::keep_specials::KeepSpecialTokens {
+        self.keep_specials_hints
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(model_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn register_kv_precision_hint(&self, model_id: &str, value: Option<&'static str>) {
         let mut hints = self
             .kv_precision_overrides
@@ -646,6 +764,15 @@ impl EngineFactory for OvEngineFactory {
             Some(v) => hints.insert(model_id.to_owned(), v),
             None => hints.remove(model_id),
         };
+    }
+
+    fn prefix_caching_built(&self, model_id: &str) -> Option<bool> {
+        self.prefix_caching_built
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(model_id)
+            .copied()
+            .flatten()
     }
 
     fn register_prefix_caching_hint(&self, model_id: &str, value: Option<bool>) {
@@ -885,6 +1012,15 @@ impl EngineFactory for OvEngineFactory {
             .get(model_id)
             .copied()
             .unwrap_or(0);
+        // U9: recorded for every load (also a kind without the setting, so a stale value from
+        // an earlier load of another kind never survives); the commit reads it only on success.
+        self.prefix_caching_built
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                model_id.to_owned(),
+                applied_prefix_caching(kind, device, prefix_caching, cache_size_gb, kv_blocks),
+            );
         let CachePlan {
             engine_dir: kv_cache_dir,
             scope_subdir,
@@ -927,7 +1063,10 @@ impl EngineFactory for OvEngineFactory {
                     .get(model_id)
                     .copied();
                 let vlm_cap = resolve_vlm_channel_cap(registered, max_num_seqs);
-                if cache_size_gb <= 0.0 && prefix_caching {
+                if prefix_caching
+                    && applied_prefix_caching(kind, device, true, cache_size_gb, kv_blocks)
+                        == Some(false)
+                {
                     // Not reachable on this project's own fleet configs (every
                     // Vision entry sets a real kv_cache_gb) but reachable via
                     // documented-legitimate config elsewhere (`vram_gb: 0.0`,
@@ -964,6 +1103,8 @@ impl EngineFactory for OvEngineFactory {
                     1,
                     kv.passed,
                 )?;
+                let mut engine = engine;
+                engine.set_keep_specials(self.keep_specials_for(model_id, model_path));
                 // C25: the vision pool is built at the first generate (the warm-up), so the
                 // reading here holds the weights only. GPU devices only: a CPU engine's memory is
                 // not in the device reading. Taken with `kv_warmup` off too (then nothing is
@@ -1023,13 +1164,14 @@ impl EngineFactory for OvEngineFactory {
                     // (the project's internal engineering log). Unlike the NPU
                     // *Whisper* pipeline (see the Stt arm), the LLM pipeline
                     // caches cleanly.
-                    let pipeline = crate::ov_pipeline::OvPipeline::new(
+                    let mut pipeline = crate::ov_pipeline::OvPipeline::new(
                         path_str,
                         device,
                         max_prompt_len,
                         min_response_len,
                         self.ov_cache_dir.as_deref(),
                     )?;
+                    pipeline.set_keep_specials(self.keep_specials_for(model_id, model_path));
                     let queue_timeout =
                         std::time::Duration::from_millis(self.admission_queue_timeout_ms);
                     let (handle, thread) = crate::npu_engine::spawn_npu_engine(
@@ -1125,6 +1267,7 @@ impl EngineFactory for OvEngineFactory {
                     )
                     .map_err(|e| hint_if_ambiguous_kind(e, model_path))?,
                 };
+                engine.set_keep_specials(self.keep_specials_for(model_id, model_path))?;
                 // A draft-attached engine already ran probe generations (`verify_on_load`) or is
                 // not worth a different warm-up; everything else gets its pool materialised now.
                 // C25: only a plain engine gets the post-construction reading (a draft-attached
@@ -1296,7 +1439,7 @@ impl EngineFactory for OvEngineFactory {
                         std::time::Duration::from_millis(self.admission_queue_timeout_ms);
                     let (handle, thread) = crate::pipelines::tts::spawn_kokoro_engine(
                         onnx_path,
-                        voices_path,
+                        &voices_path,
                         model_id,
                         device,
                         queue_timeout,
@@ -1665,6 +1808,32 @@ fn resolve_vlm_channel_cap(registered: Option<usize>, max_num_seqs: usize) -> Op
     registered.or((max_num_seqs > 0).then_some(max_num_seqs))
 }
 
+/// r092-f2 U9: the prefix-caching setting an engine of `kind` on `device` is actually built with
+/// when `requested` (per-model override, else the global) is asked for — what
+/// `GET /v1/admin/models` and the chat `sampling` echo report as `enable_prefix_caching`. `None` =
+/// the engine has no such setting. Mirrors the bridge, keep them in step:
+/// - text on a GPU/CPU (`ov_cb_create`): the `SchedulerConfig` always carries `requested`;
+/// - text on an NPU (static `LLMPipeline`): no scheduler, no prefix cache → `None`;
+/// - vision on an NPU (`ov_vlm_create`'s `vlm_on_npu`): the property is never passed → `None`;
+/// - vision elsewhere: the `scheduler_config` property is passed only with a positive
+///   `cache_size_gb` or an exact block count; without either, `GenAI`'s own default (off) applies
+///   → `Some(false)` whatever was requested;
+/// - every other kind (embedding, reranking, STT, TTS, image, decision): `None`.
+pub(crate) fn applied_prefix_caching(
+    kind: ModelKind,
+    device: &str,
+    requested: bool,
+    cache_size_gb: f64,
+    kv_blocks: u64,
+) -> Option<bool> {
+    let npu = device.starts_with("NPU");
+    match kind {
+        ModelKind::TextGen if !npu => Some(requested),
+        ModelKind::Vision if !npu => Some(requested && (cache_size_gb > 0.0 || kv_blocks > 0)),
+        _ => None,
+    }
+}
+
 /// Low-entropy, RAG-shaped probe prompt for the speculative-decoding
 /// load-time self-check (Part 7). Deliberately NOT open-ended: fact #8
 /// (the project's internal engineering log) showed
@@ -1972,12 +2141,51 @@ pub(crate) struct MockEngineFactory {
     /// The admission queue timeout of the mock vision engines this factory builds (`None` = the
     /// mock default, 30 s).
     pub vlm_queue_timeout: Option<std::time::Duration>,
+    /// What [`EngineFactory::prefix_caching_built`] answers for a text or vision model (by the
+    /// name rules of `detect_kind` and `load`; an `npu` model gets `None`, as on a real NPU);
+    /// `None` (the default) for every model, like the trait default.
+    pub prefix_caching: Option<bool>,
+    /// r092-sp fix round: the registered `keep_special_tokens` hints (as the real factory).
+    pub keep_hints: std::sync::Mutex<HashMap<String, crate::keep_specials::KeepSpecialTokens>>,
+    /// r092-sp fix round: when set, a `TextGen` engine answers every unmarked request with these
+    /// deltas (one token each) and `Done(Stop)`; `None` (the default) keeps the silent mock.
+    pub reply: Option<std::sync::Arc<Vec<String>>>,
 }
 
 #[cfg(test)]
 impl EngineFactory for MockEngineFactory {
     fn kv_passed(&self, _model_path: &Path, _kind: ModelKind, _device: &str) -> Option<String> {
         self.kv_passed.clone()
+    }
+
+    fn register_keep_specials_hint(
+        &self,
+        model_id: &str,
+        value: crate::keep_specials::KeepSpecialTokens,
+    ) {
+        let mut hints = self
+            .keep_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hints.insert(model_id.to_owned(), value);
+    }
+
+    fn keep_specials_setting(&self, model_id: &str) -> crate::keep_specials::KeepSpecialTokens {
+        self.keep_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(model_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn prefix_caching_built(&self, model_id: &str) -> Option<bool> {
+        // An `npu` name segment is the mock NPU engine (see `load`): no such setting there.
+        let npu = model_id.split(['-', '_']).any(|seg| seg.starts_with("npu"));
+        let device = if npu { "NPU" } else { "GPU" };
+        let kind = self.detect_kind(Path::new(model_id));
+        self.prefix_caching
+            .and_then(|p| applied_prefix_caching(kind, device, p, 1.0, 0))
     }
 
     fn kv_pool_inputs(
@@ -2135,6 +2343,7 @@ impl EngineFactory for MockEngineFactory {
                 // rather than a channel-dropped error.
                 let recorded = std::sync::Arc::clone(&self.recorded_params);
                 let recorded_at = std::sync::Arc::clone(&self.recorded_requested_at);
+                let reply = self.reply.clone();
                 let liveness = crate::stall_watch::EngineLiveness::new();
                 let liveness_engine = liveness.clone();
                 let thread = std::thread::spawn(move || {
@@ -2166,11 +2375,21 @@ impl EngineFactory for MockEngineFactory {
                                     .push(requested_at);
                                 // 0.9.1 S1: a marked request stalls the whole engine thread
                                 // (like a stuck step: later commands wait), holding its permit.
-                                let _ = crate::stall_watch::mock::run(
+                                let marked = crate::stall_watch::mock::run(
                                     &prompt,
                                     &token_tx,
                                     &liveness_engine,
                                 );
+                                if let (false, Some(reply)) = (marked, reply.as_ref()) {
+                                    use crate::streaming::StreamEvent;
+                                    for delta in reply.iter() {
+                                        let _ =
+                                            token_tx.try_send(StreamEvent::Token(delta.clone(), 1));
+                                    }
+                                    let _ = token_tx.try_send(StreamEvent::Done(
+                                        crate::ov_cb::FinishReason::Stop,
+                                    ));
+                                }
                                 drop(permit);
                             }
                         }
@@ -2461,6 +2680,54 @@ mod tests {
         assert_eq!(resolve_vlm_channel_cap(None, 0), None);
     }
 
+    /// r092-f2 U9: the reported prefix-caching setting follows what the bridge builds — CB text
+    /// always takes the request; vision only with a KV budget or block count (else `GenAI`'s
+    /// default, off); NPU engines and every other kind have no such setting.
+    #[test]
+    fn applied_prefix_caching_mirrors_the_bridge() {
+        use ModelKind::{Embedding, ImageGen, Reranking, Stt, TextGen, Tts, Vision};
+        for requested in [true, false] {
+            // Text CB: also with a dynamic pool (0.0, no blocks), where the scheduler still
+            // carries the flag.
+            assert_eq!(
+                applied_prefix_caching(TextGen, "GPU.1", requested, 0.0, 0),
+                Some(requested)
+            );
+            assert_eq!(
+                applied_prefix_caching(TextGen, "CPU", requested, 4.0, 0),
+                Some(requested)
+            );
+            assert_eq!(
+                applied_prefix_caching(Vision, "GPU.0", requested, 4.0, 0),
+                Some(requested)
+            );
+            assert_eq!(
+                applied_prefix_caching(Vision, "GPU.0", requested, 0.0, 512),
+                Some(requested)
+            );
+            assert_eq!(
+                applied_prefix_caching(Vision, "GPU.0", requested, 0.0, 0),
+                Some(false)
+            );
+            for device in ["NPU", "NPU.0"] {
+                assert_eq!(
+                    applied_prefix_caching(TextGen, device, requested, 4.0, 0),
+                    None
+                );
+                assert_eq!(
+                    applied_prefix_caching(Vision, device, requested, 4.0, 0),
+                    None
+                );
+            }
+            for kind in [Embedding, Reranking, Stt, Tts, ImageGen] {
+                assert_eq!(
+                    applied_prefix_caching(kind, "GPU.1", requested, 4.0, 0),
+                    None
+                );
+            }
+        }
+    }
+
     #[test]
     fn detect_tts_backend_finds_kokoro_by_voices_bin() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2471,6 +2738,70 @@ mod tests {
             TtsBackend::Kokoro {
                 onnx_name: "kokoro-v1.0.onnx",
                 voices_name: "voices.bin",
+            }
+        );
+    }
+
+    /// The numpy `.npz` of the Python kokoro-onnx package (`voices-v1.0.bin`) is refused
+    /// at detection with a message naming the fix, not decoded into a misleading 500.
+    #[test]
+    fn detect_tts_backend_refuses_numpy_voices_by_content() {
+        let npz = b"PK\x03\x04\x14\x00\x00\x00rest-of-zip";
+        let npy = b"\x93NUMPY\x01\x00rest-of-npy";
+        for (name, bytes) in [
+            ("voices-v1.0.bin", &npz[..]),
+            ("voices.bin", &npz[..]),
+            ("voices-v1.0.bin", &npy[..]),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join(name), bytes).expect("write voices");
+            std::fs::write(dir.path().join("kokoro-v1.0.onnx"), b"").expect("write onnx");
+            let e = format!(
+                "{:#}",
+                detect_tts_backend(dir.path()).expect_err("numpy voices refused")
+            );
+            assert!(
+                e.contains(&format!("Kokoro {name} is a numpy voices file")),
+                "{e}"
+            );
+            assert!(e.contains("Python kokoro-onnx"), "{e}");
+            assert!(e.contains("bincode voices.bin"), "{e}");
+            assert!(e.contains("put that voices.bin in the model folder"), "{e}");
+            assert!(
+                !e.contains(&dir.path().display().to_string()),
+                "no path in a message that can reach a client: {e}"
+            );
+        }
+    }
+
+    /// Both files present: `voices.bin` still wins, so a numpy `voices-v1.0.bin` beside a
+    /// bincode `voices.bin` is never read.
+    #[test]
+    fn detect_tts_backend_prefers_voices_bin_over_numpy_voices_v1() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("voices-v1.0.bin"), b"PK\x03\x04npz").expect("write npz");
+        std::fs::write(dir.path().join("voices.bin"), [1_u8, 3]).expect("write voices.bin");
+        std::fs::write(dir.path().join("kokoro-v1.0.int8.onnx"), b"").expect("write onnx");
+        assert_eq!(
+            detect_tts_backend(dir.path()).expect("detect"),
+            TtsBackend::Kokoro {
+                onnx_name: "kokoro-v1.0.int8.onnx",
+                voices_name: "voices.bin",
+            }
+        );
+    }
+
+    /// Content, not name: a `voices-v1.0.bin` that is not numpy is still accepted (as before).
+    #[test]
+    fn detect_tts_backend_accepts_non_numpy_voices_v1() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("voices-v1.0.bin"), [1_u8, 3]).expect("write voices");
+        std::fs::write(dir.path().join("kokoro-v1.0.onnx"), b"").expect("write onnx");
+        assert_eq!(
+            detect_tts_backend(dir.path()).expect("detect"),
+            TtsBackend::Kokoro {
+                onnx_name: "kokoro-v1.0.onnx",
+                voices_name: "voices-v1.0.bin",
             }
         );
     }
@@ -2710,12 +3041,14 @@ mod tests {
             kv_blocks_hints: std::sync::RwLock::new(HashMap::new()),
             kv_warmup: false,
             kv_precision_overrides: std::sync::RwLock::new(HashMap::new()),
+            keep_specials_hints: std::sync::RwLock::new(HashMap::new()),
             admission_queue_timeout_ms: 0,
             max_audio_duration_secs: crate::model_manager::config::default_max_audio_duration_secs(
             ),
             model_kinds: std::sync::RwLock::new(HashMap::new()),
             concurrent_streams: std::sync::RwLock::new(HashMap::new()),
             prefix_caching_overrides: std::sync::RwLock::new(HashMap::new()),
+            prefix_caching_built: std::sync::RwLock::new(HashMap::new()),
             max_prompt_len_hints: std::sync::RwLock::new(HashMap::new()),
             min_response_len_hints: std::sync::RwLock::new(HashMap::new()),
             draft_hints: std::sync::RwLock::new(HashMap::new()),

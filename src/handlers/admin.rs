@@ -563,6 +563,11 @@ struct AdminModelEntry {
     /// `max_position_embeddings` — an unknown ceiling, not a guessed one.
     #[serde(skip_serializing_if = "Option::is_none")]
     native_context_limit: Option<usize>,
+    /// r092-stt: the language codes this STT model accepts as a `language` hint, in the model's
+    /// order (read from its files at registration, so present before the first load). STT models
+    /// only: omitted for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    languages: Option<Vec<String>>,
     /// Live KV-cache occupancy percentage (0-100). `0.0` before first load,
     /// once evicted, or for an engine kind whose live occupancy can't be
     /// read (see `kv_pressure_flagged`'s doc comment — same caveat applies).
@@ -598,6 +603,14 @@ struct AdminModelEntry {
     /// How far the KV profile can be trusted: `high`, `medium` or `low` (low = legacy limit).
     #[serde(skip_serializing_if = "Option::is_none")]
     kv_profile_confidence: Option<&'static str>,
+    /// r092-f2 U9: whether the loaded engine was built with prefix caching (KV-block reuse
+    /// across requests sharing a prompt prefix) — after the per-model override, the global
+    /// default and what the engine path honours (a vision engine without a positive KV budget
+    /// gets `false`). Omitted while not loaded and for engines without the setting (NPU,
+    /// embedding, reranking, STT, TTS, image). Same name and value as the chat response's
+    /// `sampling.enable_prefix_caching`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_prefix_caching: Option<bool>,
     /// How `max_prompt_tokens` was computed: `exact` or `legacy`; omitted when there is no gate.
     #[serde(skip_serializing_if = "str::is_empty")]
     kv_gate_mode: &'static str,
@@ -784,6 +797,7 @@ pub async fn admin_list_models(
             kv_requested_gb: info.kv_requested_gb,
             clamped_by: info.kv_clamped_by.map(crate::model_manager::KvClamp::label),
             native_context_limit: info.native_context_limit,
+            languages: info.stt_languages.map(|l| l.to_vec()),
             kv_cache_usage_pct: info.kv_cache_usage_pct,
             kv_cache_usage_supported: info.kv_cache_usage_supported,
             kv_pressure_flagged: info.kv_pressure_flagged,
@@ -798,6 +812,7 @@ pub async fn admin_list_models(
                 .kv_resolution
                 .as_ref()
                 .and_then(|r| r.profile_confidence),
+            enable_prefix_caching: info.prefix_caching,
             kv_gate_mode: info.kv_gate_mode,
             limit_clamped_by: info
                 .kv_gate_clamped_by
@@ -1351,7 +1366,7 @@ pub async fn admin_load_model(
                     ModelError::InsufficientMemory(_) => {
                         // A capacity refusal, not a fault: the model can never fit, or GenAI found too little
                         // free device memory (MR-2, retry later); models already evicted are named.
-                        return (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response();
+                        return super::error::admin_insufficient_memory(format!("{e:#}"));
                     }
                     // D-04 S2: the same 503 `server_stopping` envelope as the inference routes.
                     ModelError::ShuttingDown => {
@@ -1541,7 +1556,7 @@ pub async fn admin_resize_model(
                     ModelError::InsufficientMemory(_) => {
                         // A capacity refusal, not a fault: the model can never fit, or GenAI found too little
                         // free device memory (MR-2, retry later); models already evicted are named.
-                        return (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response();
+                        return super::error::admin_insufficient_memory(format!("{e:#}"));
                     }
                     // D-04 S2: the same 503 `server_stopping` envelope as the inference routes.
                     ModelError::ShuttingDown => {
@@ -1653,7 +1668,7 @@ pub async fn admin_unload_model(
                     }
                     ModelError::GpuPoisoned => return gpu_poisoned_admin(&e),
                     ModelError::InsufficientMemory(_) => {
-                        return (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response();
+                        return super::error::admin_insufficient_memory(format!("{e:#}"));
                     }
                     // 0.9.1 S1: a stalled engine's model — the inference routes' 503 `model_unavailable`.
                     ModelError::GenerationStalled(id) => {
@@ -1741,7 +1756,7 @@ pub async fn admin_deregister_model(
                     ModelError::InsufficientMemory(_) => {
                         // A capacity refusal, not a fault: the model can never fit, or GenAI found too little
                         // free device memory (MR-2, retry later); models already evicted are named.
-                        return (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response();
+                        return super::error::admin_insufficient_memory(format!("{e:#}"));
                     }
                     // D-04 S2: the same 503 `server_stopping` envelope as the inference routes.
                     ModelError::ShuttingDown => {
@@ -1905,7 +1920,7 @@ pub async fn admin_patch_model(
                     ModelError::InsufficientMemory(_) => {
                         // A capacity refusal, not a fault: the model can never fit, or GenAI found too little
                         // free device memory (MR-2, retry later); models already evicted are named.
-                        return (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response();
+                        return super::error::admin_insufficient_memory(format!("{e:#}"));
                     }
                     // D-04 S2: the same 503 `server_stopping` envelope as the inference routes.
                     ModelError::ShuttingDown => {
@@ -1970,7 +1985,9 @@ struct AdmissionCheckResponse {
     /// meaningless and only the live system-RAM gate applies.
     vram_gated: bool,
     /// Residents that would be evicted (in eviction order) to admit the model.
-    /// Empty when it already fits or cannot be admitted at all.
+    /// Empty when it already fits; with the VRAM gate off the live RAM gate alone may still
+    /// fill it (UMA). When `fits` is `false` it is the whole sweep that was
+    /// tried and was not enough, not what a load would evict (a refused load evicts nothing).
     would_evict: Vec<String>,
     /// Members of `would_evict` with a request running now. Non-empty only for a **forced**
     /// check (`?force=true`): a plain load never evicts a busy model (see `blocked_by_busy`),
@@ -1987,10 +2004,20 @@ struct AdmissionCheckResponse {
     /// the model's resolved KV target, not the `min_kv_cache_gb` floor.
     #[serde(skip_serializing_if = "Option::is_none")]
     ram_needed_gb: Option<f64>,
-    /// Live available system RAM before any eviction, GB. Present exactly when
-    /// `ram_needed_gb` is.
+    /// Live available system RAM before any eviction, GB, with the OS reservation floor not
+    /// subtracted (the gate admits when `ram_avail_gb - ram_needed_gb >= floor`). Present
+    /// exactly when `ram_needed_gb` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     ram_avail_gb: Option<f64>,
+    /// The model's memory domain: `"system"` (shared UMA / CPU memory) or a discrete GPU's
+    /// device name (r092-adm).
+    domain: String,
+    /// When `fits` is `false`: what refuses, by stable name — `device_headroom`, `busy`,
+    /// `eviction_grace`, the memory budget's source (`domain_budgets`, `total_vram_gb`,
+    /// `device_memory`, `system_memory`) and/or the live RAM gate's limit
+    /// (`system_ram_budget_gb`, `live_free_memory`). Omitted when it fits (r092-adm).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    refused_by: Vec<String>,
     /// `true` if the model is already loaded — the check is moot.
     already_loaded: bool,
     /// Why the device-headroom gate (vision models on a discrete GPU) refuses the load even
@@ -2152,6 +2179,8 @@ pub async fn admin_check_model(
                 blocked_by_busy: check.blocked_by_busy,
                 ram_needed_gb: check.ram_needed_gb,
                 ram_avail_gb: check.ram_avail_gb,
+                domain: check.domain,
+                refused_by: check.refused_by,
                 already_loaded: check.already_loaded,
                 headroom_refusal: check.headroom_refusal,
                 headroom_not_previewed: check.headroom_not_previewed,
@@ -3114,6 +3143,7 @@ mod tests {
             kv_requested_gb: None,
             clamped_by: None,
             native_context_limit: Some(40_960),
+            languages: None,
             kv_cache_usage_pct: 0.0,
             kv_cache_usage_supported: false,
             kv_pressure_flagged: false,
@@ -3122,6 +3152,7 @@ mod tests {
             kv_precision_source: None,
             kv_bytes_per_token: None,
             kv_profile_confidence: None,
+            enable_prefix_caching: None,
             kv_gate_mode: "",
             limit_clamped_by: None,
             kv_pool_mib: 0,
@@ -3160,6 +3191,7 @@ mod tests {
             kv_requested_gb: None,
             clamped_by: None,
             native_context_limit: None,
+            languages: None,
             kv_cache_usage_pct: 0.0,
             kv_cache_usage_supported: false,
             kv_pressure_flagged: false,
@@ -3168,6 +3200,7 @@ mod tests {
             kv_precision_source: Some("auto_rule"),
             kv_bytes_per_token: Some(47_232),
             kv_profile_confidence: Some("high"),
+            enable_prefix_caching: Some(true),
             kv_gate_mode: "exact",
             limit_clamped_by: Some("pool"),
             kv_pool_mib: mib_of_gib(3.9999),
@@ -3235,6 +3268,7 @@ mod tests {
             kv_requested_gb: None,
             clamped_by: None,
             native_context_limit: None,
+            languages: None,
             kv_cache_usage_pct: 0.0,
             kv_cache_usage_supported: false,
             kv_pressure_flagged: false,
@@ -3243,6 +3277,7 @@ mod tests {
             kv_precision_source: None,
             kv_bytes_per_token: None,
             kv_profile_confidence: None,
+            enable_prefix_caching: None,
             kv_gate_mode: "",
             limit_clamped_by: None,
             kv_pool_mib: 0,
@@ -3430,12 +3465,14 @@ mod tests {
             kv_clamped_by: None,
             kv_pool_blocks: None,
             kv_resolution: None,
+            prefix_caching: None,
             kv_headroom_cap_tokens: None,
             vram_measured_mib: None,
             kv_pool_resident_mib: None,
             kv_gate_mode: "",
             kv_gate_clamped_by: None,
             native_context_limit: None,
+            stt_languages: None,
             kv_cache_usage_pct: 0.0,
             kv_cache_usage_supported: false,
             kv_pressure_flagged: false,
@@ -3555,12 +3592,17 @@ mod tests {
             blocked_by_busy: Vec::new(),
             ram_needed_gb: None,
             ram_avail_gb: None,
+            domain: "GPU.1".to_owned(),
+            refused_by: Vec::new(),
             already_loaded: false,
             headroom_refusal: None,
             headroom_not_previewed: None,
         };
         let v = serde_json::to_value(r).unwrap();
         assert_eq!(v["model"], "qwen3-8b");
+        // r092-adm: the domain is always there; `refused_by` only on a refusal.
+        assert_eq!(v["domain"], "GPU.1");
+        assert!(v.get("refused_by").is_none());
         assert_eq!(v["fits"], true);
         assert_eq!(v["needed_gb"], 6.5);
         assert_eq!(v["free_gb"], 3.0);
@@ -3590,6 +3632,8 @@ mod tests {
             blocked_by_busy: Vec::new(),
             ram_needed_gb: None,
             ram_avail_gb: None,
+            domain: "GPU.0".to_owned(),
+            refused_by: vec!["device_headroom".to_owned()],
             already_loaded: false,
             headroom_refusal: Some("the device headroom leaves room for 0.91 GiB".to_owned()),
             headroom_not_previewed: Some("not loaded here yet".to_owned()),
@@ -3616,6 +3660,8 @@ mod tests {
             blocked_by_busy: Vec::new(),
             ram_needed_gb: Some(24.0),
             ram_avail_gb: Some(23.0),
+            domain: "system".to_owned(),
+            refused_by: vec!["live_free_memory".to_owned()],
             already_loaded: false,
             headroom_refusal: None,
             headroom_not_previewed: None,
@@ -3623,6 +3669,8 @@ mod tests {
         let v = serde_json::to_value(r).unwrap();
         assert_eq!(v["ram_needed_gb"], 24.0);
         assert_eq!(v["ram_avail_gb"], 23.0);
+        assert_eq!(v["domain"], "system");
+        assert_eq!(v["refused_by"], serde_json::json!(["live_free_memory"]));
         // The shape measured: logical VRAM says yes, the RAM gate says no.
         assert_eq!(v["fits"], false);
     }
@@ -3768,6 +3816,111 @@ mod tests {
             crate::app_state::AppState::new().with_model_manager(std::sync::Arc::clone(&mm)),
         );
         (app, mm)
+    }
+
+    /// r092-f2 U9: `enable_prefix_caching` in the admin list is what the factory built each loaded
+    /// engine with; absent for a model that is not loaded (also after an unload) and for engines
+    /// without the setting (embedding, NPU).
+    #[tokio::test]
+    async fn admin_models_report_the_built_prefix_caching() {
+        use crate::model_manager::lifecycle::MockEngineFactory;
+        let cfg: crate::model_manager::Config = serde_json::from_value(serde_json::json!({
+            "models_dir": "/tmp/test-admin-prefix-models", "device": "CPU", "total_vram_gb": 0.0,
+            "models": { "text-m": {"vram_gb": 0.0}, "vlm-m": {"vram_gb": 0.0},
+                        "embed-m": {"vram_gb": 0.0}, "npu-m": {"vram_gb": 0.0},
+                        "idle-m": {"vram_gb": 0.0} }
+        }))
+        .unwrap();
+        let mm = std::sync::Arc::new(
+            crate::model_manager::ModelManager::new(
+                cfg,
+                std::sync::Arc::new(MockEngineFactory {
+                    prefix_caching: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        for id in ["text-m", "vlm-m", "embed-m", "npu-m"] {
+            mm.load_model(id).await.unwrap();
+        }
+        let app = crate::create_router(
+            crate::app_state::AppState::new().with_model_manager(std::sync::Arc::clone(&mm)),
+        );
+        let field_of = |v: &serde_json::Value, id: &str| {
+            v["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap()
+                .get("enable_prefix_caching")
+                .cloned()
+        };
+        let (_, admin) = send(&app, "GET", "/v1/admin/models", "").await;
+        assert_eq!(field_of(&admin, "text-m"), Some(true.into()), "{admin}");
+        assert_eq!(field_of(&admin, "vlm-m"), Some(true.into()), "{admin}");
+        for id in ["embed-m", "npu-m", "idle-m"] {
+            assert_eq!(field_of(&admin, id), None, "{id}: {admin}");
+        }
+        mm.evict_model("text-m").await.unwrap();
+        let (_, admin) = send(&app, "GET", "/v1/admin/models", "").await;
+        assert_eq!(field_of(&admin, "text-m"), None, "unloaded: {admin}");
+    }
+
+    /// r092-f2 W1: both model lists put the chat models (text, vision) first, then the others,
+    /// each group by id — whatever order the registry's map holds them in, and the same on every
+    /// call. A not-loaded model keeps its place in the admin list.
+    #[tokio::test]
+    async fn model_lists_put_chat_models_first_then_sort_by_id() {
+        use crate::model_manager::lifecycle::MockEngineFactory;
+        let ids = ["z-text", "c-rerank", "a-vlm", "a-embed", "b-text", "0-idle"];
+        let models: serde_json::Map<String, serde_json::Value> = ids
+            .iter()
+            .map(|id| ((*id).to_owned(), serde_json::json!({"vram_gb": 0.0})))
+            .collect();
+        let cfg: crate::model_manager::Config = serde_json::from_value(serde_json::json!({
+            "models_dir": "/tmp/test-admin-order-models", "device": "CPU", "total_vram_gb": 0.0,
+            "models": models
+        }))
+        .unwrap();
+        let mm = std::sync::Arc::new(
+            crate::model_manager::ModelManager::new(
+                cfg,
+                std::sync::Arc::new(MockEngineFactory::default()),
+            )
+            .await
+            .unwrap(),
+        );
+        for id in ids.iter().filter(|id| **id != "0-idle") {
+            mm.load_model(id).await.unwrap();
+        }
+        let app = crate::create_router(
+            crate::app_state::AppState::new().with_model_manager(std::sync::Arc::clone(&mm)),
+        );
+        let order = |v: &serde_json::Value, key: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for _ in 0..3 {
+            let (_, admin) = send(&app, "GET", "/v1/admin/models", "").await;
+            assert_eq!(
+                order(&admin, "models"),
+                ["0-idle", "a-vlm", "b-text", "z-text", "a-embed", "c-rerank"],
+                "{admin}"
+            );
+            let (_, v1) = send(&app, "GET", "/v1/models", "").await;
+            assert_eq!(
+                order(&v1, "data"),
+                ["a-vlm", "b-text", "z-text", "a-embed", "c-rerank"],
+                "{v1}"
+            );
+        }
     }
 
     /// E-12: before poisoning nothing changes; after, `/health` keeps 200 and says so,

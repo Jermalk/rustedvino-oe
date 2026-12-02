@@ -79,6 +79,10 @@ pub struct GenParams {
     /// [`Self::reasoning`] and stops the request through its early-stop path when the budget is
     /// spent inside the reasoning block, finishing it as [`FinishReason::ThinkingBudget`].
     pub thinking_budget: Option<u32>,
+    /// r092-sp: decode this request with the model's keep-specials decode (family markers kept,
+    /// every other special token dropped) — only when the engine has it on. `false` (the default,
+    /// every request but the chat handler's opt-in) = the detokenizer's own skip decode, as before.
+    pub keep_specials: bool,
 }
 
 /// The sampling seed handed to `OpenVINO`: the client's `seed`, or a fresh
@@ -90,13 +94,18 @@ pub struct GenParams {
 /// `temperature: 1.0`, live-verified on both the GPU CB and NPU paths
 /// (2026-09-29, 0.7.0 review item A3). Always sending a seed fixes all
 /// engines at the marshalling point.
+///
+/// A drawn seed is below 2^53 (r092-f2 U8b): the chat response echoes it in `sampling.seed`, and
+/// a JSON client that parses numbers as doubles (JavaScript) can send it back exactly.
 pub(crate) fn effective_seed(seed: Option<u64>) -> u64 {
+    /// Largest integer a double holds exactly is 2^53; keep the drawn seed under it.
+    const JSON_SAFE_MASK: u64 = (1 << 53) - 1;
     // `RandomState` is randomly keyed per thread and its keys advance on every
     // `new()`, so each call hashes to a different value — no RNG crate needed
     // for a non-cryptographic sampling seed.
     seed.unwrap_or_else(|| {
         use std::hash::BuildHasher;
-        std::collections::hash_map::RandomState::new().hash_one(())
+        std::collections::hash_map::RandomState::new().hash_one(()) & JSON_SAFE_MASK
     })
 }
 
@@ -133,6 +142,9 @@ pub(crate) struct OvGenParamsC {
     /// (speculative-decoding plan) — never insert mid-struct: the size-only
     /// drift guard cannot catch same-size field reordering.
     num_assistant_tokens: usize,
+    /// r092-sp: `1` = decode with special tokens kept (`skip_special_tokens(false)`), `0` = the
+    /// detokenizer default. APPENDED — never insert mid-struct.
+    keep_special_tokens: usize,
 }
 
 // ── Raw C declarations ────────────────────────────────────────────────────────
@@ -206,6 +218,8 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 
     fn ov_cb_drop_request(handle: *mut c_void, request_id: u64);
+
+    fn ov_cb_set_drop_ids(handle: *mut c_void, ids: *const i64, count: usize) -> std::ffi::c_int;
 
     fn ov_cb_has_unfinished(handle: *mut c_void) -> std::ffi::c_int;
 
@@ -413,8 +427,8 @@ pub enum FinishReason {
     /// Hit the `max_new_tokens` budget (`GenerationFinishReason::LENGTH`).
     Length,
     /// The engine stopped the request at its thinking budget, inside its reasoning
-    /// (`crate::thinking_budget`, 0.9.1): reported as `"length"`, and the handler neither
-    /// substitutes the "thinking was cut off" placeholder nor parses tool calls. Never produced
+    /// (`crate::thinking_budget`, 0.9.1): reported as `"length"`, and the handler splits it
+    /// with `extract_thinking_at_budget` and parses no tool calls. Never produced
     /// by `OpenVINO` — only by the engines' own early-stop paths. A finished request for the
     /// usage counters, not a client stop.
     ThinkingBudget,
@@ -472,6 +486,9 @@ pub struct OvCbEngine {
     /// `0` = plain pipeline. `>0` = every request is stamped assisted; only
     /// valid when the pipeline was constructed with a draft model attached.
     num_assistant_tokens: usize,
+    /// r092-sp: the model's keep-specials output strip; `Some` = every request decodes with
+    /// special tokens kept and the engine thread strips them ([`crate::keep_specials`]).
+    keep_specials: Option<std::sync::Arc<crate::keep_specials::OutputStrip>>,
 }
 
 // SAFETY: OvCbEngine owns the ContinuousBatchingPipeline exclusively. We move
@@ -576,7 +593,35 @@ impl OvCbEngine {
         Ok(Self {
             handle,
             num_assistant_tokens,
+            keep_specials: None,
         })
+    }
+
+    /// r092-sp: turn keep-specials decode on (`Some`) or off for every later request that opts in
+    /// (`GenParams::keep_specials`). R3: the bridge drops the strip's token ids before decode
+    /// (exact: an ordinary-token `<s>` stays), so this engine applies no text strip.
+    ///
+    /// # Errors
+    /// The bridge refused the drop-id set.
+    pub fn set_keep_specials(
+        &mut self,
+        strip: Option<std::sync::Arc<crate::keep_specials::OutputStrip>>,
+    ) -> anyhow::Result<()> {
+        let ids: &[i64] = strip.as_ref().map_or(&[], |s| s.drop_ids.as_slice());
+        // SAFETY: handle is non-null (invariant); `ids` lives for the call and the C side copies
+        // it into its own set.
+        let ret = unsafe { ov_cb_set_drop_ids(self.handle, ids.as_ptr(), ids.len()) };
+        if ret != 0 {
+            bail!("ov_cb_set_drop_ids failed: {}", last_error());
+        }
+        self.keep_specials = strip;
+        Ok(())
+    }
+
+    /// r092-sp: the keep-specials output strip, when on.
+    #[must_use]
+    pub fn keep_specials(&self) -> Option<&std::sync::Arc<crate::keep_specials::OutputStrip>> {
+        self.keep_specials.as_ref()
     }
 
     /// Enqueue a generation request. `request_id` must be unique among
@@ -596,9 +641,14 @@ impl OvCbEngine {
 
         // SAFETY: handle is non-null (invariant); c_prompt and the C-params
         // owned by `with_c_params` both live until the FFI call returns.
-        let ret = Self::with_c_params(params, self.num_assistant_tokens, |c_params| unsafe {
-            ov_cb_add_request(self.handle, request_id, c_prompt.as_ptr(), c_params)
-        });
+        let ret = Self::with_c_params(
+            params,
+            self.num_assistant_tokens,
+            self.keep_specials.is_some(),
+            |c_params| unsafe {
+                ov_cb_add_request(self.handle, request_id, c_prompt.as_ptr(), c_params)
+            },
+        );
 
         if ret != 0 {
             bail!("ov_cb_add_request failed: {}", last_error());
@@ -627,9 +677,14 @@ impl OvCbEngine {
         // SAFETY: handle is non-null (invariant); `ids` lives for the call (C
         // side copies it into an owned tensor); the C-params owned by
         // `with_c_params` live until the FFI call returns.
-        let ret = Self::with_c_params(params, self.num_assistant_tokens, |c_params| unsafe {
-            ov_cb_add_request_ids(self.handle, request_id, ids.as_ptr(), ids.len(), c_params)
-        });
+        let ret = Self::with_c_params(
+            params,
+            self.num_assistant_tokens,
+            self.keep_specials.is_some(),
+            |c_params| unsafe {
+                ov_cb_add_request_ids(self.handle, request_id, ids.as_ptr(), ids.len(), c_params)
+            },
+        );
 
         if ret != 0 {
             bail!("ov_cb_add_request_ids failed: {}", last_error());
@@ -645,6 +700,7 @@ impl OvCbEngine {
     pub(crate) fn with_c_params<R>(
         params: &GenParams,
         num_assistant_tokens: usize,
+        keep_special_tokens: bool,
         f: impl FnOnce(*const OvGenParamsC) -> R,
     ) -> R {
         // Build CString values for stop strings, then a pointer array.
@@ -687,6 +743,8 @@ impl OvCbEngine {
             json_schema: schema_ptr,
             top_k: params.top_k.unwrap_or(0),
             num_assistant_tokens,
+            // r092-sp: the engine has it on AND the request opted in (`GenParams::keep_specials`).
+            keep_special_tokens: usize::from(keep_special_tokens && params.keep_specials),
         };
 
         f(std::ptr::addr_of!(c_params))
@@ -1134,6 +1192,8 @@ mod tests {
         let seeds: std::collections::HashSet<u64> =
             (0..16).map(|_| super::effective_seed(None)).collect();
         assert_eq!(seeds.len(), 16);
+        // r092-f2 U8b: a drawn seed survives a JSON round trip through a double.
+        assert!(seeds.iter().all(|&s| s < (1 << 53)), "{seeds:?}");
     }
 
     /// Regression test for a real near-miss (2026-07-14): adding

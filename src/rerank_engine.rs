@@ -236,6 +236,9 @@ pub fn spawn_rerank_engine(
     let thread = std::thread::Builder::new()
         .name(format!("rerank-engine-{model_id_owned}"))
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             tracing::info!(
                 model_id = model_id_owned,
                 kind = ModelKind::Reranking.label(),

@@ -24,7 +24,7 @@ use crate::metrics::{HotMetrics, Modality};
 use crate::model_manager::{ManagedEngine, ModelKind, VLM_KV_WEDGE_MARKER};
 use crate::ov_cb::{FinishReason, GenParams};
 use crate::ov_vlm::OvVlmEngine;
-use crate::streaming::{StreamEvent, TokenSender};
+use crate::streaming::{StreamEvent, TokenSender, client_gone_before_generate};
 
 /// Last-resort VLM concurrency cap — used only when neither layer 2
 /// (`max_concurrent_streams`) nor layer 1 (`max_num_seqs`) resolves to a value
@@ -322,6 +322,11 @@ pub struct VlmHandle {
     /// a held slot counts in `active()`, so any eviction after `acquire_slot` either refuses
     /// (busy) or commits.
     committed: Arc<AtomicBool>,
+    /// X2 (r092-adm item 6): set by [`Self::request_shutdown`] (a forced eviction past its drain
+    /// deadline, or process shutdown). Shared with the engine thread: the running generation
+    /// stops at its next streamer chunk (its client gets `model_unloading`), a queued one is not
+    /// started. The vision encode / prefill before the first chunk cannot be interrupted.
+    abort: Arc<AtomicBool>,
     /// Standalone tokenizer (D-13): `/tokenize` and `/detokenize` call it directly from a blocking
     /// thread instead of queueing behind the single-stream engine thread. `None` (mock engines, or
     /// a tokenizer that failed to load) falls back to the engine-thread commands.
@@ -372,6 +377,7 @@ impl VlmHandle {
             closing: Arc::new(AtomicBool::new(false)),
             liveness: crate::stall_watch::EngineLiveness::new(),
             committed: Arc::new(AtomicBool::new(false)),
+            abort: Arc::new(AtomicBool::new(false)),
             tokenizer: None,
             tok_gate: Arc::new(Semaphore::new(VLM_TOKENIZER_CONCURRENCY)),
         }
@@ -398,6 +404,7 @@ impl VlmHandle {
             closing: Arc::new(AtomicBool::new(false)),
             liveness: crate::stall_watch::EngineLiveness::new(),
             committed: Arc::new(AtomicBool::new(false)),
+            abort: Arc::new(AtomicBool::new(false)),
             tokenizer: None,
             tok_gate: Arc::new(Semaphore::new(VLM_TOKENIZER_CONCURRENCY)),
         }
@@ -523,6 +530,14 @@ impl VlmHandle {
             handle: self,
             permit,
         })
+    }
+
+    /// X2 (r092-adm item 6): stop this engine's work — the running generation at its next
+    /// streamer chunk, queued ones before they start (each client gets `model_unloading`). Called
+    /// by a forced eviction whose drain deadline passed, and by process shutdown. Not undone: the
+    /// handle is being torn down.
+    pub(crate) fn request_shutdown(&self) {
+        self.abort.store(true, Ordering::SeqCst);
     }
 
     /// Hold every admission permit of this engine (test seam, 0.9.1 S5c): requests then park in
@@ -742,6 +757,7 @@ impl ManagedEngine for VlmHandle {
 ///
 /// # Errors
 /// Only propagates thread-spawn errors (rare OS resource exhaustion).
+#[allow(clippy::too_many_lines)] // the engine thread's one command loop, inline
 pub fn spawn_vlm_engine(
     engine: OvVlmEngine,
     model_id: &str,
@@ -765,10 +781,16 @@ pub fn spawn_vlm_engine(
     // 0.9.1 S1: shared by the handle and the engine thread, which reports its calls to it.
     let liveness = crate::stall_watch::EngineLiveness::new();
     let liveness_engine = liveness.clone();
+    // X2: the handle's abort flag, read by the engine thread.
+    let abort_handle = Arc::new(AtomicBool::new(false));
+    let abort_engine = Arc::clone(&abort_handle);
 
     let thread = std::thread::Builder::new()
         .name(format!("vlm-engine-{model_id_owned}"))
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             tracing::info!(
                 model_id = model_id_owned,
                 kind = ModelKind::Vision.label(),
@@ -791,6 +813,20 @@ pub fn spawn_vlm_engine(
                         ticket,
                         lease,
                     } => {
+                        // r092-rcA O1: a client that went away while this request queued is not
+                        // generated for: the blocking generate cannot be cancelled during its
+                        // prefill. Its slot, watchdog entry and lease are released here.
+                        if client_gone_before_generate(&token_tx, &model_id_owned, "vision") {
+                            drop((permit, ticket, lease));
+                            continue;
+                        }
+                        // X2: the engine is being stopped (forced eviction past its drain, or
+                        // shutdown): a queued request is not started.
+                        if abort_engine.load(Ordering::SeqCst) {
+                            drop((permit, ticket, lease));
+                            send_unloading(&token_tx);
+                            continue;
+                        }
                         // The allowance runs from here, not from the queueing.
                         ticket.begin();
                         // 0.9.1 S1: and the stall watchdog's call clock (before the call).
@@ -824,6 +860,7 @@ pub fn spawn_vlm_engine(
                             // ffi, permit, ticket, lease (the order used before C29).
                             (ffi, permit, ticket, lease),
                             &liveness_engine,
+                            &abort_engine,
                         );
                     }
                     // Processed inline between generations, same as the CB
@@ -860,6 +897,7 @@ pub fn spawn_vlm_engine(
             closing: Arc::new(AtomicBool::new(false)),
             liveness,
             committed: Arc::new(AtomicBool::new(false)),
+            abort: abort_handle,
             tokenizer,
             tok_gate: Arc::new(Semaphore::new(VLM_TOKENIZER_CONCURRENCY)),
         },
@@ -921,6 +959,11 @@ pub(crate) fn mock_seen_params(model_id: &str) -> Vec<MockVlmSeen> {
 #[cfg(test)]
 pub(crate) const MOCK_VLM_GENERATE_ERROR: &str = "__mock_vlm_generate_error__";
 
+/// X2 test marker: a message containing it makes the mock VLM stream one chunk every 10 ms for up
+/// to 60 s, checking the handle's abort flag before each chunk as the real streamer does.
+#[cfg(test)]
+pub(crate) const MOCK_VLM_LONG_STREAM: &str = "__mock_vlm_long_stream__";
+
 /// A message containing this marker (with `tools` present) makes the mock VLM
 /// answer with a Qwen XML tool call carrying Python literals (`True`, `None`)
 /// and a numeric-looking string, as Qwen3.5/3.6 do (QXL R4).
@@ -971,6 +1014,8 @@ pub(crate) fn spawn_mock_vlm_with_timeout(
     let liveness = crate::stall_watch::EngineLiveness::new();
     let liveness_engine = liveness.clone();
     let mock_id = model_id.to_owned();
+    let abort_handle = Arc::new(AtomicBool::new(false));
+    let abort_engine = Arc::clone(&abort_handle);
 
     let thread = std::thread::spawn(move || {
         while let Some(cmd) = rx.blocking_recv() {
@@ -1027,6 +1072,29 @@ pub(crate) fn spawn_mock_vlm_with_timeout(
                         let _ = token_tx.try_send(StreamEvent::Done(FinishReason::Stop));
                         continue;
                     }
+                    if joined.contains(MOCK_VLM_LONG_STREAM) {
+                        let mut stopped = false;
+                        for _ in 0..6000 {
+                            if abort_engine.load(Ordering::SeqCst) {
+                                stopped = true;
+                                break;
+                            }
+                            if token_tx
+                                .try_send(StreamEvent::Token("x".to_owned(), 1))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        drop(slot);
+                        if stopped {
+                            send_unloading(&token_tx);
+                        } else {
+                            let _ = token_tx.try_send(StreamEvent::Done(FinishReason::Length));
+                        }
+                        continue;
+                    }
                     let _ = token_tx.blocking_send(StreamEvent::Token(text.to_owned(), 1));
                     // Same order as the real engine (C29): slot first, then Done.
                     drop(slot);
@@ -1077,6 +1145,7 @@ pub(crate) fn spawn_mock_vlm_with_timeout(
             closing: Arc::new(AtomicBool::new(false)),
             liveness,
             committed: Arc::new(AtomicBool::new(false)),
+            abort: abort_handle,
             tokenizer: None,
             tok_gate: Arc::new(Semaphore::new(VLM_TOKENIZER_CONCURRENCY)),
         },
@@ -1128,6 +1197,7 @@ fn run_generate<S>(
     started_at: Instant,
     slot: S,
     liveness: &crate::stall_watch::EngineLiveness,
+    abort: &AtomicBool,
 ) {
     // A VLM serves both text-only and image-bearing requests; the per-request
     // `modality` label records which this was (a text-only query to a VLM is
@@ -1143,13 +1213,29 @@ fn run_generate<S>(
     // image preprocessing, the template and prefill are ahead of it.
     let engine_started_at = Instant::now();
     let mut stream = VlmStream::new(model_id, modality, started_at, params);
+    stream.abort = Some(abort);
+    // r092-sp: a keep-specials model's raw chunks lose every special token but the family
+    // markers before anything else sees them (held-back tail flushed after the generation).
+    // (`false` = keep generating, this engine's convention; see `keep_specials::ChunkFeed`.)
+    let mut feed =
+        crate::keep_specials::ChunkFeed::new(engine.keep_specials(), params.keep_specials, false);
     let result = engine.generate(messages, images, tools, extra_context, params, |text| {
         // 0.9.1 S1: a streamer callback is progress. It fires on decoded text only, so a long
         // run of tokens that decode to nothing (skipped special tokens) reads as silence — the
         // documented limit (no bridge change in 0.9.1).
         liveness.progress();
-        stream.on_chunk(text, token_tx, metrics)
+        // X2 (fix round m7): checked on every raw streamer chunk, before the keep-specials feed
+        // (which may hold a chunk back and not call `on_chunk` for it).
+        if stream.abort_requested() {
+            return true;
+        }
+        feed.feed(text, |t| stream.on_chunk(t, token_tx, metrics))
     });
+    // The held-back tail of a generation that ended by itself is delivered; the abort flag is
+    // not read here (a finished generation never becomes `model_unloading`).
+    if !stream.unloaded {
+        feed.finish(|t| stream.on_chunk(t, token_tx, metrics));
+    }
     liveness.end();
     let VlmStream {
         first_chunk_at,
@@ -1157,8 +1243,24 @@ fn run_generate<S>(
         completion_tokens,
         aborted_early,
         budget,
+        unloaded,
+        server_ended,
         ..
     } = stream;
+    // X2: stopped by a forced eviction / shutdown: the client gets `model_unloading`, not a
+    // normal finish (as on the text engine). Slot released first (C29).
+    if unloaded {
+        // N3: its wall time is still a request's duration.
+        metrics.record_duration(modality, started_at.elapsed().as_secs_f64());
+        tracing::warn!(
+            model_id,
+            completion_tokens,
+            "VLM generation aborted: the engine is being stopped (forced eviction or shutdown)"
+        );
+        drop(slot);
+        send_unloading(token_tx);
+        return;
+    }
     finish_vlm_generation(
         slot,
         result,
@@ -1168,6 +1270,7 @@ fn run_generate<S>(
             started_at,
             completion_tokens,
             aborted_early,
+            server_ended,
             max_new_tokens: params.max_new_tokens,
             message_count: messages.len(),
             tools_count: tools.map_or(0, <[serde_json::Value]>::len),
@@ -1184,6 +1287,16 @@ fn run_generate<S>(
         metrics,
         |text: &str| engine.count_tokens(text),
     );
+}
+
+/// X2: the terminal pair for a request stopped because its engine is being stopped: an error the
+/// inference mapping answers as `model_unloading` (the text engine's code), then `Done`.
+fn send_unloading(token_tx: &TokenSender) {
+    let _ = token_tx.try_send(StreamEvent::Error(format!(
+        "{}: the model was unloaded while this request was running",
+        crate::handlers::error::ENGINE_SHUTDOWN_MARKER
+    )));
+    let _ = token_tx.try_send(StreamEvent::Done(crate::ov_cb::FinishReason::Stop));
 }
 
 /// One VLM generation's streamer state; [`Self::on_chunk`] is the streamer callback's body (a
@@ -1209,6 +1322,13 @@ struct VlmStream<'a> {
     /// approximately. The reported `reasoning_tokens` is
     /// the recount after the generation, as for every VLM request.
     budget: Option<crate::thinking_budget::BudgetTracker>,
+    /// X2: the handle's abort flag (`None` in tests that drive the callback alone).
+    abort: Option<&'a AtomicBool>,
+    /// X2: the callback stopped the generation because the abort flag was set.
+    unloaded: bool,
+    /// r092-rp item 2: the callback stopped the generation because the server ended the reply
+    /// at a client stop string (a finished request, unlike `aborted_early`).
+    server_ended: bool,
 }
 
 impl<'a> VlmStream<'a> {
@@ -1226,7 +1346,21 @@ impl<'a> VlmStream<'a> {
                 params.thinking_budget,
                 crate::thinking_budget::VLM_TOKENS_PER_CHUNK_PERCENT,
             ),
+            abort: None,
+            unloaded: false,
+            server_ended: false,
         }
+    }
+
+    /// X2: whether the handle's abort flag is set (a forced eviction past its drain, or
+    /// shutdown); marks the generation `unloaded`. Read by the streamer callback on each raw
+    /// chunk, which then stops the pipeline without delivering that chunk.
+    fn abort_requested(&mut self) -> bool {
+        if self.abort.is_some_and(|a| a.load(Ordering::SeqCst)) {
+            self.aborted_early = true;
+            self.unloaded = true;
+        }
+        self.unloaded
     }
 
     /// The streamer callback for one decoded chunk: `true` stops the pipeline (this engine's
@@ -1256,11 +1390,41 @@ impl<'a> VlmStream<'a> {
                 true
             }
             Err(TrySendError::Closed(_)) => {
-                self.aborted_early = true;
+                // r092-rp item 2: the server ended the reply at a client stop string (the
+                // handler marked the receiver) — the generation stops here as for a disconnect,
+                // but the request is a finished one (counted, prefill sample), logged at DEBUG.
+                // Review n1: this chunk was never delivered, so it leaves the reply's text and
+                // count (its usage); `tokens_generated_total` keeps it (generated, as on CB).
+                if token_tx.ended_by_server() {
+                    self.output
+                        .truncate(self.output.len().saturating_sub(text.len()));
+                    self.completion_tokens = self.completion_tokens.saturating_sub(1);
+                    if !self.server_ended {
+                        self.server_ended = true;
+                        tracing::debug!(
+                            model_id = self.model_id,
+                            chunks = self.completion_tokens,
+                            "VLM reply ended by the server at a client stop string — stopping \
+                             its generation"
+                        );
+                    }
+                } else {
+                    self.aborted_early = true;
+                }
                 true
             }
         }
     }
+}
+
+/// The KV-admission wedge rule of [`finish_vlm_generation`] (see the comment there): the
+/// pipeline decoded nothing although the streamer did not stop it on purpose — a client stop
+/// (`aborted_early`), a server-side stop cut (`server_ended`, r092-rp) and a thinking-budget
+/// stop (0.9.1) are deliberate — and the budget was bounded.
+fn vlm_is_kv_wedge(generated_tokens: usize, tail: &VlmGenTail<'_>) -> bool {
+    generated_tokens == 0
+        && !(tail.aborted_early || tail.server_ended || tail.budget.stopped)
+        && tail.max_new_tokens != 0
 }
 
 /// 0.9.1: feed a delivered VLM chunk to the request's budget (one per chunk); `true` when the
@@ -1295,6 +1459,10 @@ struct VlmGenTail<'a> {
     completion_tokens: u64,
     /// The token closure asked the pipeline to stop (client gone / not keeping up).
     aborted_early: bool,
+    /// r092-rp item 2: the token closure stopped the pipeline because the server ended the
+    /// reply at a client stop string — a finished request, but a deliberate streamer stop, so
+    /// never read as a KV wedge.
+    server_ended: bool,
     max_new_tokens: usize,
     message_count: usize,
     tools_count: usize,
@@ -1346,6 +1514,7 @@ fn finish_vlm_generation<S, C>(
         output,
         reasoning,
         budget,
+        ..
     } = *tail;
 
     // Record end-to-end duration + per-generation throughput regardless of
@@ -1398,9 +1567,7 @@ fn finish_vlm_generation<S, C>(
             // 400 on HTTP and never gets here; under the exact gate an
             // unbounded budget arrives resolved to the pool room (P-02), so
             // wedge detection applies to it.
-            // 0.9.1: a thinking-budget stop is a deliberate streamer stop too, never a wedge.
-            let is_kv_wedge =
-                generated_tokens == 0 && !aborted_early && !budget.stopped && max_new_tokens != 0;
+            let is_kv_wedge = vlm_is_kv_wedge(generated_tokens, tail);
             if is_kv_wedge {
                 metrics.kv_scheduler_drop();
                 tracing::error!(
@@ -2223,6 +2390,7 @@ mod active_contract_tests {
                 started_at: Instant::now(),
                 completion_tokens: 3,
                 aborted_early: false,
+                server_ended: false,
                 max_new_tokens,
                 message_count: 1,
                 tools_count: 0,
@@ -2360,6 +2528,7 @@ mod active_contract_tests {
                     started_at: Instant::now(),
                     completion_tokens: 3,
                     aborted_early: stopped,
+                    server_ended: false,
                     max_new_tokens: 64,
                     message_count: 1,
                     tools_count: 0,
@@ -2584,6 +2753,132 @@ mod active_contract_tests {
     /// Drives the real streamer callback (`VlmStream::on_chunk`) the way the pipeline does — one
     /// call per chunk until it answers `true` (stop) — then the real tail. Returns the chunks the
     /// pipeline delivered, the events and the stream.
+    /// X2 (r092-adm item 6): once the handle's abort flag is set, the real streamer callback stops
+    /// the generation at the next chunk, delivers nothing more and marks it `unloaded`; the
+    /// terminal pair maps to `model_unloading`.
+    #[test]
+    fn the_abort_flag_stops_the_vlm_stream_at_the_next_chunk() {
+        let (tx, mut rx) = crate::streaming::stream_channel();
+        let metrics = HotMetrics::new(ModelKind::Vision, "x2-vlm", "GPU.0");
+        let params = GenParams::default();
+        let abort = AtomicBool::new(false);
+        let mut stream = VlmStream::new("x2-vlm", Modality::Text, Instant::now(), &params);
+        stream.abort = Some(&abort);
+        // The callback's order: the flag first (on every raw chunk), then the feed / on_chunk.
+        assert!(!stream.abort_requested());
+        assert!(!stream.on_chunk("a", &tx, &metrics));
+        abort.store(true, Ordering::SeqCst);
+        assert!(stream.abort_requested(), "stops");
+        assert!(stream.unloaded && stream.aborted_early);
+        assert_eq!(stream.output, "a", "nothing after the flag is delivered");
+        // m7: the flush of a generation that ended by itself goes through `on_chunk` alone,
+        // which does not read the flag — it is delivered and the request is not `unloaded`.
+        let mut done = VlmStream::new("x2-vlm", Modality::Text, Instant::now(), &params);
+        done.abort = Some(&abort);
+        assert!(!done.on_chunk("tail", &tx, &metrics));
+        assert!(!done.unloaded);
+        assert_eq!(done.output, "tail");
+        let _ = rx.try_recv(); // drop the two Token events read below as `a` / `tail`
+        let _ = rx.try_recv();
+        send_unloading(&tx);
+        let mut events = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        assert!(matches!(&events[0], StreamEvent::Error(m)
+            if m.contains(crate::handlers::error::ENGINE_SHUTDOWN_MARKER)));
+        assert!(matches!(events[1], StreamEvent::Done(_)));
+    }
+
+    /// r092-rp item 2: a closed channel stops the VLM generation either way; a receiver the
+    /// handler marked as a server-side end (client stop string) is NOT a client stop, so the
+    /// tail records it as a finished request; a plain drop (disconnect) records nothing.
+    #[test]
+    fn rp_a_server_ended_vlm_reply_stops_and_is_counted_as_finished() {
+        for server in [true, false] {
+            let (tx, rx) = crate::streaming::stream_channel();
+            let metrics = HotMetrics::new(ModelKind::Vision, "rp-vlm", "GPU.0");
+            let params = GenParams::default();
+            let mut stream = VlmStream::new("rp-vlm", Modality::Text, Instant::now(), &params);
+            if server {
+                rx.end_by_server();
+            } else {
+                drop(rx);
+            }
+            assert!(stream.on_chunk("a", &tx, &metrics), "stops");
+            assert!(stream.on_chunk("b", &tx, &metrics), "stops again");
+            assert_eq!(stream.aborted_early, !server, "server {server}");
+            assert_eq!(stream.server_ended, server);
+            // Review n1: a server-ended reply does not count chunks it never delivered.
+            let (out, n) = if server { ("", 0) } else { ("ab", 2) };
+            assert_eq!(
+                (stream.output.as_str(), stream.completion_tokens),
+                (out, n),
+                "server {server}"
+            );
+            let (_, r) = run_vlm_usage_with(
+                (
+                    stream.aborted_early,
+                    crate::thinking_budget::BudgetOutcome::default(),
+                ),
+                "ab",
+                50,
+                2,
+                None,
+                |s: &str| Ok(s.len()),
+            );
+            let want = if server { Some(50.0) } else { Some(0.0) };
+            assert_eq!(
+                sample(
+                    &r,
+                    "rustedvino_prompt_tokens_total",
+                    "modality=\"multimodal\""
+                ),
+                want,
+                "server {server}"
+            );
+        }
+    }
+
+    /// r092-rp item 2: a server-ended VLM reply is a deliberate streamer stop — even if the
+    /// pipeline reported 0 generated tokens it is never read as a KV wedge (no Error, no
+    /// scheduler-drop count); without the mark the same tail reports the wedge.
+    #[test]
+    fn rp_a_server_ended_vlm_reply_is_never_a_kv_wedge() {
+        for server_ended in [true, false] {
+            let (tx, mut rx) = crate::streaming::stream_channel();
+            let metrics = HotMetrics::new(ModelKind::Vision, "rp-wedge", "GPU.0");
+            finish_vlm_generation(
+                (),
+                Ok((FinishReason::Stop, 10, 0, 1.0)),
+                &VlmGenTail {
+                    model_id: "rp-wedge",
+                    modality: Modality::Text,
+                    started_at: Instant::now(),
+                    completion_tokens: 2,
+                    aborted_early: false,
+                    server_ended,
+                    max_new_tokens: 16,
+                    message_count: 1,
+                    tools_count: 0,
+                    prefill: None,
+                    output: "ab",
+                    reasoning: crate::prompt_builder::ReasoningSplit::default(),
+                    budget: crate::thinking_budget::BudgetOutcome::default(),
+                },
+                &tx,
+                &metrics,
+                |_: &str| Ok(0),
+            );
+            drop(tx);
+            let mut wedge = false;
+            while let Ok(ev) = rx.try_recv() {
+                wedge |= matches!(ev, StreamEvent::Error(ref m) if m.contains(VLM_KV_WEDGE_MARKER));
+            }
+            assert_eq!(wedge, !server_ended, "server_ended {server_ended}");
+        }
+    }
+
     fn drive_vlm_stream(
         chunks: &[&str],
         budget: Option<u32>,
@@ -2618,6 +2913,7 @@ mod active_contract_tests {
                 started_at,
                 completion_tokens: stream.completion_tokens,
                 aborted_early: stream.aborted_early,
+                server_ended: stream.server_ended,
                 max_new_tokens: params.max_new_tokens,
                 message_count: 1,
                 tools_count: 0,

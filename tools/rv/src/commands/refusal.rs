@@ -13,8 +13,10 @@
 //!   default), and evictions never lift availability above `min(MemTotal, budget)`. So
 //!   `ram_needed_gb + reservation > system_ram_budget_gb` means the budget is the limit.
 //! - The check's figures are taken before any simulated eviction. On a refusal, `would_evict` is
-//!   the whole sweep (every evictable resident of the domain; the server's doc comment saying it
-//!   is empty then is stale): even evicting all of them is not enough.
+//!   the whole sweep (every evictable resident of the domain): even evicting all of them is not
+//!   enough.
+//! - Since r092-adm the check also carries the model's `domain` and `refused_by` (the refusing
+//!   gates by stable name); when present, [`ServerGates`] decides instead of the inference above.
 
 use std::path::Path;
 
@@ -164,6 +166,7 @@ pub(crate) fn sweep_phrase(n: usize) -> String {
 /// model — those keep their own messages). `caps`: the config's caps (`None`: unreadable).
 /// `nothing_loaded`: `Some(true)` when the server lists no model in any loaded state, `None` when
 /// that is unknown. `None` back when neither gate refuses by `rv`'s arithmetic (it cannot tell).
+#[allow(clippy::too_many_lines)] // one linear verdict: the server's gates or the inference, then text
 pub(crate) fn analyse(
     check: &Value,
     caps: Option<&Caps>,
@@ -171,8 +174,6 @@ pub(crate) fn analyse(
 ) -> Option<Refusal> {
     let needed = check["needed_gb"].as_f64().unwrap_or(0.0);
     let free = check["free_gb"].as_f64().unwrap_or(0.0);
-    // Older servers omit `vram_gated`: gated.
-    let vram_refuses = check["vram_gated"].as_bool().unwrap_or(true) && needed > free;
     let ram = match (
         check["ram_needed_gb"].as_f64(),
         check["ram_avail_gb"].as_f64(),
@@ -181,7 +182,18 @@ pub(crate) fn analyse(
         _ => None,
     };
     let floor = ram_floor_gb(caps);
-    let ram_refuses = ram.is_some_and(|(n, a)| a - n < floor);
+    // r092-adm: a server that names the refusing gates (`refused_by`) and the domain is not
+    // second-guessed; an older one is read by the arithmetic below.
+    let server = ServerGates::read(check, floor);
+    let (vram_refuses, ram_refuses) = if let Some(s) = &server {
+        (s.vram.is_some(), s.ram.is_some())
+    } else {
+        // Older servers omit `vram_gated`: gated.
+        (
+            check["vram_gated"].as_bool().unwrap_or(true) && needed > free,
+            ram.is_some_and(|(n, a)| a - n < floor),
+        )
+    };
     if !vram_refuses && !ram_refuses {
         return None;
     }
@@ -203,16 +215,29 @@ pub(crate) fn analyse(
         ));
     }
 
-    // Proven caps: (key, value) per gate.
-    let vram_cap = caps
-        .filter(|_| vram_refuses)
-        .and_then(|c| vram_cap_key(c, needed, free, ram.is_some()));
+    // Proven caps: (key, value) per gate. With the server's gates, the domain names the key
+    // exactly (no guess between several caps); the need above the cap still has to prove it.
+    let vram_cap = caps.filter(|_| vram_refuses).and_then(|c| match &server {
+        Some(s) => s.vram_cap(c, needed),
+        None => vram_cap_key(c, needed, free, ram.is_some()),
+    });
     // `a ≤ b` always holds against this server (availability is capped at the budget); it guards
-    // a config edited since the server started.
+    // a config edited since the server started. The server's `system_ram_budget_gb` gate is
+    // proof by itself (it says the budget clamped what evictions could reach).
+    let server_ram_cap = server
+        .as_ref()
+        .is_some_and(|s| s.ram == Some("system_ram_budget_gb"));
     let ram_cap = caps
         .filter(|_| ram_refuses)
         .and_then(|c| c.system_ram_budget_gb)
-        .filter(|b| *b > 0.0 && ram.is_some_and(|(n, a)| n + floor > *b && a <= b + SAME_GB));
+        .filter(|b| {
+            *b > 0.0
+                && if server.is_some() {
+                    server_ram_cap
+                } else {
+                    ram.is_some_and(|(n, a)| n + floor > *b && a <= b + SAME_GB)
+                }
+        });
     let mut proven: Vec<String> = Vec::new();
     if let Some((k, v)) = &vram_cap {
         proven.push(format!("{k} {}", gb(*v)));
@@ -248,8 +273,9 @@ pub(crate) fn analyse(
     // include one an eviction would satisfy. A short gate surely refuses when nothing is loaded,
     // when its config cap is proven, or when it is the only one short (else the check would fit).
     let nothing = nothing_loaded == Some(true);
-    let vram_sure = vram_refuses && (nothing || vram_cap.is_some() || !ram_refuses);
-    let ram_sure = ram_refuses && (nothing || ram_cap.is_some() || !vram_refuses);
+    let told = server.is_some();
+    let vram_sure = vram_refuses && (told || nothing || vram_cap.is_some() || !ram_refuses);
+    let ram_sure = ram_refuses && (told || nothing || ram_cap.is_some() || !vram_refuses);
     let gates = match (vram_sure, ram_sure) {
         (true, true) => "GPU budget and system RAM",
         (true, false) => "GPU budget",
@@ -274,6 +300,99 @@ pub(crate) fn analyse(
         cap_proven,
         figures: figures.join(" · "),
         config_line,
+    })
+}
+
+/// The refusing gates as a newer server (r092-adm) names them in `/check`'s `refused_by`, with
+/// the model's `domain`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServerGates {
+    /// The model's memory domain.
+    pub domain: String,
+    /// The memory-budget gate's source, when it refuses: `domain_budgets`, `total_vram_gb`,
+    /// `device_memory` or `system_memory`.
+    pub vram: Option<&'static str>,
+    /// The live RAM gate's limit, when it refuses: `system_ram_budget_gb` or `live_free_memory`,
+    /// or `system_memory` (total RAM) for a load on the `system` domain that can never fit in it.
+    pub ram: Option<&'static str>,
+    /// Models inside their eviction-grace window would make room (retry later, or `--force`).
+    pub grace: bool,
+}
+
+impl ServerGates {
+    /// `None` for an older server (no `refused_by` or no `domain`). `floor`: the RAM reservation
+    /// the server keeps free ([`ram_floor_gb`]).
+    ///
+    /// `system_memory` is two limits on the `system` domain (r092-nf): the derived memory budget
+    /// and, since 0.9.2, total RAM when a load can never fit in it. The server lists it once.
+    /// When the check's RAM figures fall short it is read as the RAM gate, and as the budget gate
+    /// too only when the budget figures fall short as well.
+    pub(crate) fn read(check: &Value, floor: f64) -> Option<Self> {
+        let list = check["refused_by"].as_array()?;
+        let domain = check["domain"].as_str()?.to_owned();
+        let has = |k: &str| list.iter().any(|v| v.as_str() == Some(k));
+        let mut vram = [
+            "domain_budgets",
+            "total_vram_gb",
+            "device_memory",
+            "system_memory",
+        ]
+        .into_iter()
+        .find(|k| has(k));
+        let ram_short = match (
+            check["ram_needed_gb"].as_f64(),
+            check["ram_avail_gb"].as_f64(),
+        ) {
+            (Some(n), Some(a)) => a - n < floor,
+            _ => false,
+        };
+        let system_ram = domain == "system" && has("system_memory") && ram_short;
+        if system_ram && vram == Some("system_memory") {
+            let needed = check["needed_gb"].as_f64().unwrap_or(0.0);
+            let free = check["free_gb"].as_f64().unwrap_or(0.0);
+            let budget_short = check["vram_gated"].as_bool().unwrap_or(true) && needed > free;
+            if !budget_short {
+                vram = None;
+            }
+        }
+        let ram = ["system_ram_budget_gb", "live_free_memory"]
+            .into_iter()
+            .find(|k| has(k))
+            .or(system_ram.then_some("system_memory"));
+        Some(Self {
+            domain,
+            vram,
+            ram,
+            grace: has("eviction_grace"),
+        })
+    }
+
+    /// The config cap the server names, proven by the need above it (evicting everything frees
+    /// at most what is booked).
+    fn vram_cap(&self, caps: &Caps, needed: f64) -> Option<(String, f64)> {
+        let (key, v) = match self.vram? {
+            "total_vram_gb" => ("total_vram_gb".to_owned(), caps.total_vram_gb?),
+            "domain_budgets" => {
+                let (_, v) = caps
+                    .domain_budgets
+                    .iter()
+                    .find(|(d, _)| *d == self.domain)?;
+                (format!("domain_budgets[\"{}\"]", self.domain), *v)
+            }
+            _ => return None,
+        };
+        (v > 0.0 && needed > v + 1e-9).then_some((key, v))
+    }
+}
+
+/// `rv load`'s line when the server says the room is held by models inside their eviction-grace
+/// window (`refused_by` `eviction_grace`): transient, not a capacity verdict.
+pub(crate) fn grace_line(check: &Value) -> Option<&'static str> {
+    ServerGates::read(check, ram_floor_gb(None))
+        .filter(|s| s.grace)
+        .map(|_| {
+        "the room is held by models inside their eviction-grace window (loaded or used less than \
+         eviction_grace_secs ago) — retry when it ends, or `--force` to evict them now"
     })
 }
 
@@ -355,6 +474,95 @@ mod tests {
                  to load this model"
             )
         );
+    }
+
+    /// r092-adm: a newer server's `refused_by` + `domain` decide the gates and the cap key; rv
+    /// does not infer. Here the RAM figures alone would also blame RAM, but the server says only
+    /// the budget refuses, and names `domain_budgets` for this domain among two caps.
+    #[test]
+    fn server_gates_are_used_instead_of_inferring() {
+        let mut c = json!({"fits": false, "needed_gb": 22.0, "free_gb": 18.0, "vram_gated": true,
+                           "would_evict": [], "domain": "GPU.1",
+                           "refused_by": ["domain_budgets"]});
+        let caps = Caps::from_value(&json!({"total_vram_gb": 18.0,
+                                            "domain_budgets": {"GPU.1": 20.0, "GPU.0": 8.0}}));
+        let r = analyse(&c, Some(&caps), Some(false)).expect("refusal");
+        assert_eq!(r.gates, "GPU budget");
+        assert_eq!(
+            r.config_line.as_deref(),
+            Some(
+                "limit: config.json sets domain_budgets[\"GPU.1\"] 20.0 — raise to load this model"
+            )
+        );
+        // Without the server's fields (older server) two caps make the key a guess: hedged.
+        c.as_object_mut().map(|o| {
+            o.remove("refused_by");
+            o.remove("domain")
+        });
+        let old = analyse(&c, Some(&caps), Some(false)).expect("refusal");
+        assert!(!old.cap_proven, "{old:?}");
+    }
+
+    /// r092-adm: the server's `system_ram_budget_gb` gate proves the budget; `live_free_memory`
+    /// does not blame config.json.
+    #[test]
+    fn server_ram_gate_names_the_budget_or_live_memory() {
+        let c = json!({"fits": false, "needed_gb": 12.0, "free_gb": 20.0, "vram_gated": false,
+                       "ram_needed_gb": 15.0, "ram_avail_gb": 17.0, "domain": "system",
+                       "refused_by": ["system_ram_budget_gb"]});
+        let caps = Caps::from_value(&json!({"system_ram_budget_gb": 17.0,
+                                            "system_ram_reservation_gb": 4.0}));
+        let r = analyse(&c, Some(&caps), Some(false)).expect("refusal");
+        assert_eq!(r.gates, "system RAM");
+        assert!(r.cap_proven);
+        let mut live = c.clone();
+        live["refused_by"] = json!(["live_free_memory"]);
+        let r = analyse(&live, Some(&caps), Some(false)).expect("refusal");
+        assert_eq!(r.gates, "system RAM");
+        assert!(!r.cap_proven, "{r:?}");
+        let mut grace = c;
+        grace["refused_by"] = json!(["eviction_grace"]);
+        assert!(grace_line(&grace).is_some());
+        assert!(grace_line(&live).is_none());
+    }
+
+    /// r092-nf re-review N1: with no `system_ram_budget_gb` and no `domain_budgets["system"]`, a
+    /// load above total RAM is refused by total RAM (`system_memory`) and, when its booked need is
+    /// over it too, by the derived system budget (`system_memory` as well, listed once). `rv`
+    /// reads `system_memory` as the RAM gate when the RAM figures fall short, and keeps the
+    /// budget gate only when the budget figures fall short too.
+    #[test]
+    fn system_memory_on_the_system_domain_is_the_ram_gate_when_ram_falls_short() {
+        let caps = Caps::from_value(&json!({"system_ram_reservation_gb": 4.0}));
+        // Both short: 28 GB booked need against 26 GB free; 30 GB RAM need, 20 GB available.
+        let both = json!({"fits": false, "needed_gb": 28.0, "free_gb": 26.0, "vram_gated": true,
+                          "ram_needed_gb": 30.0, "ram_avail_gb": 20.0, "domain": "system",
+                          "refused_by": ["system_memory"]});
+        let s = ServerGates::read(&both, 4.0).expect("gates");
+        assert_eq!(
+            (s.vram, s.ram),
+            (Some("system_memory"), Some("system_memory"))
+        );
+        let r = analyse(&both, Some(&caps), Some(false)).expect("refusal");
+        assert_eq!(r.gates, "GPU budget and system RAM");
+        assert!(r.figures.contains("RAM: needs 30.0 GB"), "{r:?}");
+        // Only the full KV charge is over the ceiling: the budget figures fit (20 ≤ 26), the RAM
+        // figures do not. No GPU-budget line whose need is below its free figure.
+        let ram_only = json!({"fits": false, "needed_gb": 20.0, "free_gb": 26.0, "vram_gated": true,
+                              "ram_needed_gb": 28.0, "ram_avail_gb": 25.0, "domain": "system",
+                              "refused_by": ["system_memory"]});
+        let s = ServerGates::read(&ram_only, 4.0).expect("gates");
+        assert_eq!((s.vram, s.ram), (None, Some("system_memory")));
+        let r = analyse(&ram_only, Some(&caps), Some(false)).expect("refusal");
+        assert_eq!(r.gates, "system RAM");
+        assert!(!r.figures.contains("GPU budget"), "{r:?}");
+        assert!(r.figures.contains("RAM: needs 28.0 GB"), "{r:?}");
+        // A discrete GPU's or a budget-only `system_memory` (RAM figures fine) stays the budget.
+        let budget_only = json!({"fits": false, "needed_gb": 28.0, "free_gb": 26.0,
+                                 "vram_gated": true, "ram_needed_gb": 10.0, "ram_avail_gb": 25.0,
+                                 "domain": "system", "refused_by": ["system_memory"]});
+        let s = ServerGates::read(&budget_only, 4.0).expect("gates");
+        assert_eq!((s.vram, s.ram), (Some("system_memory"), None));
     }
 
     #[test]

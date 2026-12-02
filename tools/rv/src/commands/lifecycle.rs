@@ -197,17 +197,17 @@ fn not_persisted(body: Option<&Payload>) -> bool {
 pub struct AddArgs {
     /// must match a directory name under models_dir (see `rv list`)
     pub model: String,
-    /// VRAM estimate in GiB (0.0 to skip VRAM gating). Omit to auto-detect from
-    /// the model directory's on-disk size
+    /// VRAM estimate in GiB (0.0 skips VRAM gating; omitted: the model directory's on-disk size)
     #[arg(long)]
     pub vram_gb: Option<f64>,
-    /// text_gen|vision|embedding|stt|tts|image_gen|reranking|decision (default: auto-detect;
-    /// decision is never auto-detected and must be given)
-    #[arg(long)]
+    /// text_gen|vision|embedding|stt|tts|image_gen|reranking|decision
+    /// (default: auto-detect; decision is never auto-detected and must
+    /// be given)
+    #[arg(long, verbatim_doc_comment)]
     pub kind: Option<String>,
-    /// e.g. GPU.1, CPU, NPU (default: the server places the model; the global config
-    /// device is used only with default_placement: "device")
-    #[arg(long)]
+    /// e.g. GPU.1, CPU, NPU (default: the server places the model; the
+    /// global config device is used only with default_placement: "device")
+    #[arg(long, verbatim_doc_comment)]
     pub device: Option<String>,
     /// KV cache size in GiB
     #[arg(long, allow_hyphen_values = true)]
@@ -218,13 +218,15 @@ pub struct AddArgs {
     /// never evict this model once loaded
     #[arg(long)]
     pub pinned: bool,
-    /// force prefix caching ON for this model (it also follows the server's `enable_prefix_caching`
-    /// setting; hybrid Qwen3.5/3.6/3.8 models on a GPU run with it on)
-    #[arg(long)]
+    /// force prefix caching ON for this model (it also follows the
+    /// server's `enable_prefix_caching` setting; hybrid Qwen3.5/3.6/3.8
+    /// models on a GPU run with it on)
+    #[arg(long, verbatim_doc_comment)]
     pub enable_prefix_caching: bool,
-    /// default thinking budget in tokens (0 = thinking off). STRICT: a request that thinks past
-    /// it ends with finish_reason "length" and normally no answer
-    #[arg(long)]
+    /// default thinking budget in tokens (0 = thinking off). STRICT: a
+    /// request that thinks past it ends with finish_reason "length" and
+    /// normally no answer
+    #[arg(long, verbatim_doc_comment)]
     pub thinking_budget_tokens: Option<u32>,
     /// don't prompt for confirmation
     #[arg(short = 'y', long)]
@@ -540,9 +542,10 @@ pub struct LoadArgs {
     /// concurrent stream cap
     #[arg(long)]
     pub max_concurrent_streams: Option<u32>,
-    /// bypass the eviction-grace window AND evict a model that has a request running (it is
-    /// drained for up to 15 s, then aborted; prints what the evictions did)
-    #[arg(long)]
+    /// bypass the eviction-grace window AND evict a model that has a
+    /// request running (it is drained for up to 15 s, then aborted;
+    /// prints what the evictions did)
+    #[arg(long, verbatim_doc_comment)]
     pub force: bool,
     /// skip the pre-load admission check
     #[arg(long)]
@@ -606,6 +609,13 @@ fn does_not_fit_message(
         );
     }
     if busy.is_empty() {
+        // r092-adm: the server says the grace window is what holds the room.
+        if let Some(why) = refusal::grace_line(check) {
+            return format!(
+                "{} '{model}' does not fit now — needs {needed:.1} GB, {free:.1} GB free; {why}",
+                st.bad()
+            );
+        }
         // On a refusal `would_evict` is the server's whole sweep: evicting all of it is not enough.
         let sweep = refusal::sweep_len(check);
         if let Some(r) = refusal::analyse(check, caps, nothing_loaded) {

@@ -155,10 +155,8 @@ fn main() -> std::process::ExitCode {
         );
     }
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    // W6a: on Linux its threads get the crash handler's 64 KiB signal stack (see the builder).
+    let rt = match rustedvino::startup::server_runtime_builder().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("failed to build the Tokio runtime: {e}");

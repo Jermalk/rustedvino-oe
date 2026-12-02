@@ -8,6 +8,7 @@
 // ============================================================
 
 pub mod image;
+pub mod kokoro;
 pub mod piper;
 pub mod stt;
 pub mod tts;

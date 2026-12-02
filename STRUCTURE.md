@@ -78,13 +78,14 @@ src/
   ov_vlm.rs                  — Safe Rust wrapper for OV VLM C bridge
   ov_decide.rs               — Safe Rust wrapper for the decision (/v1/systemone) C bridge
   ov_tokenizer.rs            — standalone thread-safe tokenizer, so /tokenize and /detokenize need not wait for the engine thread
-  ov_tts.rs                  — Safe Rust wrapper for OV TTS C bridge (SpeechT5 only; Kokoro and VITS are pure-Rust ORT paths in pipelines/tts.rs)
+  ov_tts.rs                  — Safe Rust wrapper for OV TTS C bridge (SpeechT5 only; Kokoro, Piper and VITS are ORT paths in pipelines/tts.rs)
   ov_pipeline.rs             — Shared OV pipeline helpers
   pipelines/
     mod.rs                   — Pipeline trait definitions
     stt.rs                   — STT engine thread + SttHandle
     tts.rs                   — TTS engine thread + TtsHandle (Kokoro-82M, Coqui VITS, Piper, SpeechT5)
     piper.rs                 — Piper VITS voices: voice config, espeak-ng phonemizer (run as a separate program), phoneme ids
+    kokoro.rs                — Kokoro-82M front end: espeak-ng phonemes (Piper's runner, en-us), model vocab, runs ≤ 509 phonemes, voices.bin reader, load-time self-check
     image.rs                 — Image engine thread + ImageHandle (SDXL, FLUX)
   systemone/
     mod.rs                   — /v1/systemone wire format (Ollama v0.35.0-compatible), the model-free half
@@ -112,6 +113,7 @@ scripts/
 
 tools/
   rv/                        — the admin CLI (Rust port of scripts/rv, plus start/stop/restart/version/resize/completeness/reload-keys/voice-pin/sessions); a separate crate with no OpenVINO dependency, shipped in the release bundles
+  rv-pull/                   — the `rv pull` download helper (beta): Hugging Face repo → models_dir, resumable, every file verified; its own crate, no OpenVINO, shipped next to rv in the Linux bundle
   bench/                     — rvbench.py (per-model figures), cmpbench.py + cmptable.py (RustedVINO vs OVMS vs OpenArc on your card; see CMPBENCH.md), stdlib-only Python
   semsearch/                 — semantic search over Markdown notes (/v1/embeddings, /v1/rerank)
   livecaptions/              — live captions + optional translation (/v1/audio/transcriptions, /v1/chat/completions)

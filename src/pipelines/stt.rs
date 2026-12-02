@@ -79,10 +79,14 @@ impl Transcription {
 
 // ── Language hint ───────────────────────────────────────────────────────────
 
-/// The language codes Whisper's tokenizer has a `<|xx|>` token for (`openai/whisper`
-/// `tokenizer.py` `LANGUAGES`, the same set every multilingual Whisper checkpoint, fine-tunes
-/// included, carries). The bridge builds `"<|" + language + "|>"`; a code outside this set has no
-/// such token and used to fail inside the pipeline as a 500 (FM-3).
+/// Every language code Whisper's tokenizer has a `<|xx|>` token for (`openai/whisper`
+/// `tokenizer.py` `LANGUAGES`, as of large-v3). The bridge builds `"<|" + language + "|>"`; a code
+/// the model has no such token for used to fail inside the pipeline as a 500 (FM-3).
+///
+/// Not every checkpoint carries all of them: v1/v2 models (and fine-tunes of them) have 99, without
+/// `yue`, and `.en` models are English-only. Each STT model's own list is read from its files at
+/// registration ([`resolve_stt_languages`]); this full list is the fallback when the files say
+/// nothing usable, and the reference for "a code Whisper knows" in the refusal message.
 pub const WHISPER_LANGUAGES: [&str; 100] = [
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",
     "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur",
@@ -102,20 +106,238 @@ pub const WHISPER_LANGUAGES: [&str; 100] = [
 /// # Errors
 /// Any other value: a client-facing message naming the accepted form (a 400 on the HTTP routes).
 pub fn normalize_language(raw: &str) -> Result<Option<String>, String> {
+    normalize_language_for(raw, None)
+}
+
+/// [`normalize_language`] checked against one model's own language list (r092-stt).
+///
+/// `model` is `(model id, its languages)` from [`resolve_stt_languages`]; `None` (an unknown or
+/// non-STT model, or no model manager) checks against [`WHISPER_LANGUAGES`] exactly as
+/// [`normalize_language`] does. With a list, a code in it is accepted (also one Whisper's own
+/// list lacks, if the model's files declare it); a code Whisper knows but this model does not is
+/// refused with a message naming the model; any other code gets the same message as without a
+/// list.
+///
+/// # Errors
+/// A client-facing message (a 400 `invalid_language` on the HTTP routes, an `asr` error event on
+/// the realtime socket).
+pub fn normalize_language_for(
+    raw: &str,
+    model: Option<(&str, &[String])>,
+) -> Result<Option<String>, String> {
     let lowered = raw.trim().to_ascii_lowercase();
     if lowered.is_empty() || lowered == "auto" {
         return Ok(None);
     }
     let base = lowered.split(['-', '_']).next().unwrap_or_default();
-    if WHISPER_LANGUAGES.contains(&base) {
-        return Ok(Some(base.to_owned()));
-    }
     let shown: String = raw.trim().chars().take(32).collect();
+    match model {
+        Some((_, codes)) if codes.iter().any(|c| c == base) => return Ok(Some(base.to_owned())),
+        Some((model_id, codes)) if WHISPER_LANGUAGES.contains(&base) => {
+            // Short lists (an English-only model) are named in full; long ones point at the
+            // admin field rather than flooding the error.
+            let accepted = if codes.len() <= 5 {
+                format!("it accepts {}", codes.join(", "))
+            } else {
+                format!("it accepts {} languages", codes.len())
+            };
+            return Err(format!(
+                "language '{shown}' is not supported by model '{model_id}' ({accepted}; the list \
+                 is the model's \"languages\" field in GET /v1/admin/models) — use one of its \
+                 languages, or \"auto\" or no language field to detect the language"
+            ));
+        }
+        None if WHISPER_LANGUAGES.contains(&base) => return Ok(Some(base.to_owned())),
+        Some(_) | None => {}
+    }
     Err(format!(
         "unsupported language '{shown}' — use a language code Whisper knows (ISO 639-1, such as \
          \"en\" or \"pl\"; a region suffix such as \"pl-PL\" is accepted), or \"auto\" or no \
          language field to detect the language"
     ))
+}
+
+/// [`normalize_language_for`] against `model`'s [`SttLanguages`], returning what the engine is
+/// given: for an English-only model an accepted `en` (or `en-US`) becomes `None`. Such a model
+/// has no language token, and `OpenVINO` `GenAI` refuses any `language` for a model that is not
+/// multilingual ("Cannot specify 'language' for not multilingual model."); it transcribes English
+/// without one (R-1).
+///
+/// # Errors
+/// As [`normalize_language_for`].
+pub fn language_for_engine(
+    raw: &str,
+    model: Option<(&str, &SttLanguages)>,
+) -> Result<Option<String>, String> {
+    let checked = normalize_language_for(raw, model.map(|(id, l)| (id, &*l.codes)))?;
+    let english_only = model.is_some_and(|(_, l)| l.source == LanguageSource::EnglishOnly);
+    // r092-rp N-8: the engine is given the code as the model's `lang_to_id` key spells it (an
+    // upper-case `<|PL|>` key gets `PL`), since `GenAI` looks the token up as written.
+    Ok(checked.filter(|_| !english_only).map(|code| {
+        model
+            .and_then(|(_, l)| l.engine_spelling(&code))
+            .map_or(code, str::to_owned)
+    }))
+}
+
+/// Where an STT model's language list ([`SttLanguages`]) came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageSource {
+    /// `generation_config.json` `lang_to_id` (`<|xx|>` keys, in token-id order).
+    LangToId,
+    /// `generation_config.json` `is_multilingual: false`: English only (`.en` models).
+    EnglishOnly,
+    /// Nothing usable in the files: the full [`WHISPER_LANGUAGES`] list.
+    Fallback,
+}
+
+impl LanguageSource {
+    /// The label used in the registration log line.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LangToId => "lang_to_id",
+            Self::EnglishOnly => "english_only",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+/// One STT model's accepted language codes and where they came from (r092-stt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SttLanguages {
+    /// The codes, in the model's order (token id for `lang_to_id`), lower-cased.
+    pub codes: Arc<[String]>,
+    /// Where they came from.
+    pub source: LanguageSource,
+    /// r092-rp N-8: `(code, spelling)` for the codes whose `lang_to_id` key is not lower-case
+    /// (`<|PL|>` → `("pl", "PL")`); empty for the usual all-lower-case files.
+    pub spellings: Arc<[(String, String)]>,
+}
+
+impl SttLanguages {
+    /// How the model's files spell `code` (a lower-case entry of [`Self::codes`]) when that
+    /// differs from `code`; `None` when it is spelled as is.
+    #[must_use]
+    pub fn engine_spelling(&self, code: &str) -> Option<&str> {
+        self.spellings
+            .iter()
+            .find(|(c, _)| c == code)
+            .map(|(_, s)| s.as_str())
+    }
+}
+
+/// A parsed language list: the lower-cased codes, their source, the `(code, spelling)` pairs.
+type ParsedLanguages = (Vec<String>, LanguageSource, Vec<(String, String)>);
+
+/// Parse a Whisper `generation_config.json` text into its language list, or the reason it has
+/// none usable (the caller falls back).
+///
+/// - `is_multilingual: false` wins over any `lang_to_id`: English only. Here this agrees with
+///   [`crate::ov_whisper::resolve_can_translate`] (which then says "cannot translate").
+/// - `is_multilingual` absent is read as **multilingual**, as `OpenVINO` `GenAI`'s
+///   `WhisperGenerationConfig` defaults it (`true`) — that default decides whether the engine
+///   accepts a `language` at all, so the list follows it: `lang_to_id` when usable, else the
+///   fallback. `resolve_can_translate` reads an absent flag as `false`, so for that one file shape
+///   (`lang_to_id` without `is_multilingual`) the model lists languages but is refused for
+///   translation; both answers are safe ones (no request reaches the engine with a language it
+///   refuses).
+/// - `lang_to_id` keys not of the form `<|xx|>` (or without an integer id) are skipped; codes are
+///   lower-cased (requests are matched lower-cased); a code that occurs twice (after
+///   lower-casing) keeps its lowest token id, and that key's own spelling is what the engine is
+///   given (the `(code, spelling)` pairs returned for keys that are not lower-case, r092-rp N-8).
+fn languages_from_generation_config(
+    model_id: &str,
+    text: &str,
+) -> Result<ParsedLanguages, &'static str> {
+    let cfg: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "generation_config.json is not valid JSON")?;
+    if cfg
+        .get("is_multilingual")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        return Ok((vec!["en".to_owned()], LanguageSource::EnglishOnly, vec![]));
+    }
+    let Some(map) = cfg.get("lang_to_id").and_then(serde_json::Value::as_object) else {
+        return Err("generation_config.json has no lang_to_id");
+    };
+    let mut pairs: Vec<(u64, String, String)> = Vec::with_capacity(map.len());
+    for (key, id) in map {
+        let spelled = key
+            .strip_prefix("<|")
+            .and_then(|k| k.strip_suffix("|>"))
+            .filter(|c| !c.is_empty());
+        if let (Some(spelled), Some(id)) = (spelled, id.as_u64()) {
+            let code = spelled.to_ascii_lowercase();
+            if !WHISPER_LANGUAGES.contains(&code.as_str()) {
+                tracing::debug!(
+                    model_id,
+                    code = code.as_str(),
+                    "STT model declares a language code outside Whisper's list (kept)"
+                );
+            }
+            pairs.push((id, code, spelled.to_owned()));
+        } else {
+            tracing::debug!(
+                model_id,
+                key = key.as_str(),
+                "STT model lang_to_id entry skipped (not <|code|> with an integer id)"
+            );
+        }
+    }
+    if pairs.is_empty() {
+        return Err("generation_config.json lang_to_id has no usable entry");
+    }
+    // JSON object keys are unique, but two keys can meet after lower-casing (`<|PL|>`, `<|pl|>`):
+    // keep the first in token-id order.
+    pairs.sort();
+    let mut seen = std::collections::HashSet::new();
+    let mut codes: Vec<String> = Vec::with_capacity(pairs.len());
+    let mut spellings: Vec<(String, String)> = Vec::new();
+    for (_, code, spelled) in pairs {
+        if seen.insert(code.clone()) {
+            if spelled != code {
+                spellings.push((code.clone(), spelled));
+            }
+            codes.push(code);
+        }
+    }
+    Ok((codes, LanguageSource::LangToId, spellings))
+}
+
+/// The languages the STT model in `model_dir` accepts, from its files only (no pipeline load, so
+/// an `on_demand` model has them before its first load). Blocking file I/O: call off the async
+/// runtime. Logs one INFO line (model, count, source), and a WARN naming the reason when it falls
+/// back to the full [`WHISPER_LANGUAGES`] list.
+#[must_use]
+pub fn resolve_stt_languages(model_id: &str, model_dir: &std::path::Path) -> SttLanguages {
+    let parsed = std::fs::read_to_string(model_dir.join("generation_config.json"))
+        .map_err(|_| "no readable generation_config.json")
+        .and_then(|text| languages_from_generation_config(model_id, &text));
+    let (codes, source, spellings) = parsed.unwrap_or_else(|reason| {
+        tracing::warn!(
+            model_id,
+            reason,
+            "STT model languages unknown — accepting every language Whisper knows"
+        );
+        (
+            WHISPER_LANGUAGES.iter().map(|&c| c.to_owned()).collect(),
+            LanguageSource::Fallback,
+            vec![],
+        )
+    });
+    tracing::info!(
+        model_id,
+        count = codes.len(),
+        source = source.label(),
+        "STT model languages"
+    );
+    SttLanguages {
+        codes: codes.into(),
+        source,
+        spellings: spellings.into(),
+    }
 }
 
 // ── Commands ────────────────────────────────────────────────────────────────
@@ -396,6 +618,9 @@ pub fn spawn_stt_engine(
     let thread = std::thread::Builder::new()
         .name(format!("stt-engine-{model_id_owned}"))
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             tracing::info!(
                 model_id = model_id_owned,
                 kind = ModelKind::Stt.label(),
@@ -1465,5 +1690,212 @@ mod language_tests {
                 "{raw:?}: {msg}"
             );
         }
+    }
+}
+
+/// r092-stt: per-model language lists from the model's files, and the per-model check.
+#[cfg(test)]
+pub(crate) mod per_model_language_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::{
+        LanguageSource, WHISPER_LANGUAGES, language_for_engine, normalize_language,
+        normalize_language_for, resolve_stt_languages,
+    };
+
+    /// A `generation_config.json` `lang_to_id` for the first `n` Whisper codes, ids from 50259
+    /// (the real layout: v1/v2 = the first 99, v3 = all 100 with `yue` last).
+    pub(crate) fn lang_to_id_json(n: usize) -> String {
+        let entries: Vec<String> = WHISPER_LANGUAGES
+            .iter()
+            .take(n)
+            .zip(50_259_u64..)
+            .map(|(c, id)| format!("\"<|{c}|>\": {id}"))
+            .collect();
+        format!(
+            "{{\"is_multilingual\": true, \"lang_to_id\": {{{}}}, \"task_to_id\": \
+             {{\"transcribe\": 50360, \"translate\": 50359}}}}",
+            entries.join(", ")
+        )
+    }
+
+    /// A real HF `.en` `generation_config.json` shape: `is_multilingual: false`, no languages.
+    pub(crate) const EN_ONLY_JSON: &str = r#"{"is_multilingual": false, "max_length": 448}"#;
+
+    /// Write `json` as `<root>/<id>/generation_config.json` (a fixture model dir).
+    pub(crate) fn fixture(root: &std::path::Path, id: &str, json: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("generation_config.json"), json).expect("write");
+    }
+
+    fn resolve(json: Option<&str>) -> (Vec<String>, LanguageSource) {
+        let root = tempfile::tempdir().expect("tempdir");
+        if let Some(json) = json {
+            fixture(root.path(), "m", json);
+        }
+        let l = resolve_stt_languages("m", &root.path().join("m"));
+        (l.codes.to_vec(), l.source)
+    }
+
+    #[test]
+    fn v3_has_yue_v2_does_not_in_token_order() {
+        let (v3, src) = resolve(Some(&lang_to_id_json(100)));
+        assert_eq!(src, LanguageSource::LangToId);
+        assert_eq!(v3.len(), 100);
+        assert_eq!(v3.first().map(String::as_str), Some("en"));
+        assert_eq!(v3.last().map(String::as_str), Some("yue"));
+        let (v2, _) = resolve(Some(&lang_to_id_json(99)));
+        assert_eq!(v2.len(), 99);
+        assert!(!v2.iter().any(|c| c == "yue"));
+        assert_eq!(v2.as_slice(), &v3[..99], "same order as the token ids");
+    }
+
+    /// R-1: an English-only model accepts `en` / `en-US` / `auto` but the engine gets no language;
+    /// a multilingual model still gets `en`.
+    #[test]
+    fn english_only_model_gets_no_language() {
+        let root = tempfile::tempdir().expect("tempdir");
+        fixture(root.path(), "e", EN_ONLY_JSON);
+        fixture(root.path(), "m", &lang_to_id_json(99));
+        let en = resolve_stt_languages("e", &root.path().join("e"));
+        let multi = resolve_stt_languages("m", &root.path().join("m"));
+        for raw in ["en", "EN-us", "auto", ""] {
+            assert_eq!(
+                language_for_engine(raw, Some(("e", &en))).unwrap(),
+                None,
+                "{raw:?}"
+            );
+        }
+        assert!(language_for_engine("pl", Some(("e", &en))).is_err());
+        assert_eq!(
+            language_for_engine("en", Some(("m", &multi)))
+                .unwrap()
+                .as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            language_for_engine("pl", None).unwrap().as_deref(),
+            Some("pl")
+        );
+    }
+
+    /// N-3: codes are lower-cased; two keys meeting after that keep the lowest token id.
+    /// N-1: no `is_multilingual` reads as multilingual (`GenAI`'s default), so `lang_to_id` is used.
+    #[test]
+    fn codes_lower_cased_duplicates_keep_lowest_id() {
+        let (codes, src) = resolve(Some(
+            r#"{"lang_to_id": {"<|DE|>": 50261, "<|PL|>": 50300, "<|pl|>": 50269}}"#,
+        ));
+        assert_eq!(src, LanguageSource::LangToId);
+        assert_eq!(codes, ["de", "pl"]);
+    }
+
+    /// r092-rp N-8: an upper-case `lang_to_id` key is matched lower-case but the engine is given
+    /// the key's own spelling (the token `GenAI` looks up); a lower-case file is unchanged; the
+    /// lower-case twin of a key keeps the lowest id's spelling.
+    #[test]
+    fn an_upper_case_key_reaches_the_engine_as_spelled() {
+        let root = tempfile::tempdir().expect("tempdir");
+        fixture(
+            root.path(),
+            "u",
+            r#"{"lang_to_id": {"<|EN|>": 50259, "<|PL|>": 50269, "<|de|>": 50261, "<|pl|>": 50300}}"#,
+        );
+        fixture(root.path(), "l", &lang_to_id_json(99));
+        let upper = resolve_stt_languages("u", &root.path().join("u"));
+        assert_eq!(&*upper.codes, ["en", "de", "pl"]);
+        let engine = |raw: &str| language_for_engine(raw, Some(("u", &upper))).unwrap();
+        assert_eq!(engine("pl").as_deref(), Some("PL"));
+        assert_eq!(engine("PL-pl").as_deref(), Some("PL"));
+        assert_eq!(engine("en").as_deref(), Some("EN"));
+        assert_eq!(engine("de").as_deref(), Some("de"));
+        assert_eq!(engine("auto"), None);
+        let lower = resolve_stt_languages("l", &root.path().join("l"));
+        assert!(lower.spellings.is_empty());
+        assert_eq!(
+            language_for_engine("PL", Some(("l", &lower)))
+                .unwrap()
+                .as_deref(),
+            Some("pl")
+        );
+    }
+
+    #[test]
+    fn order_follows_token_id_not_file_order() {
+        let (codes, _) = resolve(Some(
+            r#"{"lang_to_id": {"<|pl|>": 50269, "<|en|>": 50259, "<|de|>": 50261}}"#,
+        ));
+        assert_eq!(codes, ["en", "de", "pl"]);
+    }
+
+    #[test]
+    fn english_only_wins_over_any_lang_to_id() {
+        assert_eq!(
+            resolve(Some(EN_ONLY_JSON)),
+            (vec!["en".to_owned()], LanguageSource::EnglishOnly)
+        );
+        let with_map = r#"{"is_multilingual": false, "lang_to_id": {"<|pl|>": 50269}}"#;
+        assert_eq!(resolve(Some(with_map)).1, LanguageSource::EnglishOnly);
+    }
+
+    #[test]
+    fn nothing_usable_falls_back_to_the_full_list() {
+        for json in [
+            None,
+            Some("not json"),
+            Some(r#"{"is_multilingual": true}"#),
+            Some(r#"{"lang_to_id": {}}"#),
+            Some(r#"{"lang_to_id": {"pl": 1, "<||>": 2, "<|de|>": "x"}}"#),
+        ] {
+            let (codes, src) = resolve(json);
+            assert_eq!(src, LanguageSource::Fallback, "{json:?}");
+            assert_eq!(codes.len(), WHISPER_LANGUAGES.len(), "{json:?}");
+        }
+    }
+
+    /// Bad keys are skipped, the good ones kept; a code Whisper's list lacks is kept as declared.
+    #[test]
+    fn odd_keys_skipped_unknown_codes_kept() {
+        let (codes, src) = resolve(Some(
+            r#"{"lang_to_id": {"<|vi|>": 50278, "bogus": 1, "<|qq|>": 50400}}"#,
+        ));
+        assert_eq!(src, LanguageSource::LangToId);
+        assert_eq!(codes, ["vi", "qq"]);
+        let list = codes.as_slice();
+        assert_eq!(
+            normalize_language_for("qq", Some(("m", list)))
+                .unwrap()
+                .as_deref(),
+            Some("qq")
+        );
+    }
+
+    #[test]
+    fn per_model_check() {
+        let v3: Vec<String> = WHISPER_LANGUAGES.iter().map(|&c| c.to_owned()).collect();
+        let v2 = &v3[..99];
+        let en = vec!["en".to_owned()];
+        let ok =
+            |raw: &str, list: &[String]| normalize_language_for(raw, Some(("w", list))).unwrap();
+        assert_eq!(ok("yue", &v3).as_deref(), Some("yue"));
+        assert_eq!(ok("pl-PL", v2).as_deref(), Some("pl"));
+        assert_eq!(ok("auto", &en), None);
+        assert_eq!(ok("", &en), None);
+        assert_eq!(ok("EN-us", &en).as_deref(), Some("en"));
+
+        let msg = normalize_language_for("yue", Some(("whisper-base", v2))).unwrap_err();
+        assert!(
+            msg.contains("'yue'") && msg.contains("'whisper-base'") && msg.contains("99 languages"),
+            "{msg}"
+        );
+        assert!(msg.contains("GET /v1/admin/models") && msg.contains("\"languages\""));
+        let msg = normalize_language_for("pl", Some(("tiny.en", &en))).unwrap_err();
+        assert!(msg.contains("it accepts en;"), "{msg}");
+        // A code Whisper has no token for: today's message, model or not.
+        let unknown = normalize_language("xx").unwrap_err();
+        assert_eq!(
+            normalize_language_for("xx", Some(("w", v2))).unwrap_err(),
+            unknown
+        );
     }
 }

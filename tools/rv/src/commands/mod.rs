@@ -5,6 +5,7 @@ use crate::ctx::Ctx;
 
 pub mod check;
 pub mod config;
+pub mod external;
 pub mod lifecycle;
 pub mod logs;
 pub mod metrics;
@@ -12,6 +13,8 @@ pub mod models;
 pub mod ops;
 pub mod outcome;
 pub mod prompt;
+pub mod pull;
+pub mod pull_help;
 mod refusal;
 pub mod service;
 pub mod status;

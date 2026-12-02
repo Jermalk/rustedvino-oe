@@ -27,8 +27,9 @@ pub mod embeddings;
 /// Shared `OpenAI`-compatible error envelope (`openai_error`).
 pub mod error;
 
-/// Phase 5 media handlers (`/v1/audio/transcriptions`, `/v1/audio/speech`,
-/// `/v1/images/generations`). 5.0 scaffold: all three return 501.
+/// Phase 5 media handlers (`/v1/audio/transcriptions`, `/v1/audio/translations`,
+/// `/v1/audio/speech`, `/v1/images/generations`, `/v1/images/edits`), backed by the real STT,
+/// TTS and image pipelines.
 pub mod media;
 
 /// F1b: the shared bounded wait on an on-demand load, and the streaming keep-alive splice.

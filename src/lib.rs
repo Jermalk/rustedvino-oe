@@ -25,6 +25,7 @@ pub mod gpu_probe;
 mod handlers;
 pub mod image_util;
 pub mod in_flight;
+pub mod keep_specials;
 pub mod log_ring;
 pub mod metrics;
 pub mod model_completeness;
@@ -48,8 +49,10 @@ pub mod reasoning_tokens;
 pub mod rerank_engine;
 #[cfg(unix)]
 pub mod shutdown_signals;
+pub mod special_tokens;
 pub mod stall_watch;
 pub mod startup;
+pub mod stop_trim;
 pub mod streaming;
 #[cfg(unix)]
 pub mod supervisor;

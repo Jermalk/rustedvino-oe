@@ -63,6 +63,9 @@ struct OvGenParamsC {
     /// APPENDED (speculative-decoding plan) — never insert mid-struct: the
     /// size-only drift guard cannot catch same-size field reordering.
     num_assistant_tokens: usize,
+    /// r092-sp: `1` = keep-specials decode (`TextStreamer` with `skip_special_tokens(false)`).
+    /// APPENDED — never insert mid-struct.
+    keep_special_tokens: usize,
 }
 
 // ── VLM token callback (same ABI as OvTokenCallback in ov_bridge.cpp) ───────
@@ -152,6 +155,8 @@ pub use crate::ov_cb::FinishReason;
 /// that same thread. `drop` frees the pipeline and its GPU memory synchronously.
 pub struct OvVlmEngine {
     handle: *mut c_void,
+    /// r092-sp: the model's keep-specials output strip (see `OvCbEngine::set_keep_specials`).
+    keep_specials: Option<std::sync::Arc<crate::keep_specials::OutputStrip>>,
 }
 
 // SAFETY: OvVlmEngine owns the VLMPipeline exclusively. The raw pointer is
@@ -250,7 +255,24 @@ impl OvVlmEngine {
         }
 
         tracing::info!(model = %model_path, device = %device, "VLM engine loaded");
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            keep_specials: None,
+        })
+    }
+
+    /// r092-sp: turn keep-specials decode on (`Some`) or off for every later generation.
+    pub fn set_keep_specials(
+        &mut self,
+        strip: Option<std::sync::Arc<crate::keep_specials::OutputStrip>>,
+    ) {
+        self.keep_specials = strip;
+    }
+
+    /// r092-sp: the keep-specials output strip, when on.
+    #[must_use]
+    pub fn keep_specials(&self) -> Option<&std::sync::Arc<crate::keep_specials::OutputStrip>> {
+        self.keep_specials.as_ref()
     }
 
     /// Generate text from a chat history + decoded images.
@@ -352,6 +374,7 @@ impl OvVlmEngine {
             json_schema: schema_ptr,
             top_k: params.top_k.unwrap_or(0),
             num_assistant_tokens: 0,
+            keep_special_tokens: usize::from(self.keep_specials.is_some() && params.keep_specials),
         };
 
         // Image arrays (zero-copy: Rust owns the pixel buffers).

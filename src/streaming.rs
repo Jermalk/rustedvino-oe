@@ -31,6 +31,9 @@
 //   blocking_send is the only safe choice there.
 // ============================================================
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tokio::sync::mpsc;
 
 use crate::ov_cb::FinishReason;
@@ -89,22 +92,102 @@ pub enum StreamEvent {
 
 /// The sending half of the token channel.
 ///
-/// Moved into the inference closure; call `blocking_send` from the
-/// OV Streamer callback (which runs synchronously on the blocking thread).
-pub type TokenSender = mpsc::Sender<StreamEvent>;
+/// Moved into the inference closure; the engines `try_send` into it (it derefs to the
+/// `tokio` sender). Besides the channel it carries the request's "ended by the server" mark
+/// ([`TokenReceiver::end_by_server`]), so an engine that finds the receiver gone can tell a
+/// server-side stop cut from a client disconnect (r092-rp item 2).
+#[derive(Debug, Clone)]
+pub struct TokenSender {
+    inner: mpsc::Sender<StreamEvent>,
+    ended_by_server: Arc<AtomicBool>,
+}
 
-/// The receiving half of the token channel.
-///
-/// Wrapped with `ReceiverStream` in the chat handler to become a
-/// `futures::Stream` that axum's `Sse` can drive.
-pub type TokenReceiver = mpsc::Receiver<StreamEvent>;
+impl TokenSender {
+    /// Whether the handler dropped the receiver because the reply was complete (a client
+    /// `stop` string cut it before the engine's own end), not because the client went away.
+    /// Meaningful once a send found the channel closed (or `is_closed()` is true).
+    #[must_use]
+    pub fn ended_by_server(&self) -> bool {
+        self.ended_by_server.load(Ordering::SeqCst)
+    }
+}
+
+impl std::ops::Deref for TokenSender {
+    type Target = mpsc::Sender<StreamEvent>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// The receiving half of the token channel (derefs to the `tokio` receiver).
+#[derive(Debug)]
+pub struct TokenReceiver {
+    inner: mpsc::Receiver<StreamEvent>,
+    ended_by_server: Arc<AtomicBool>,
+}
+
+impl TokenReceiver {
+    /// Drop the receiver because the reply is complete — the server cut it at a client `stop`
+    /// string before the engine's own end (r092-rcB P1). The mark is set BEFORE the drop closes
+    /// the channel, so an engine that then sees the channel closed reads it as set: it records
+    /// the request as finished and logs at DEBUG, not as a client disconnect.
+    pub fn end_by_server(self) {
+        self.ended_by_server.store(true, Ordering::SeqCst);
+        drop(self);
+    }
+}
+
+impl std::ops::Deref for TokenReceiver {
+    type Target = mpsc::Receiver<StreamEvent>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// `recv` needs `&mut` on the tokio receiver. Note (review n3): this also exposes its `close()`,
+/// which closes the channel WITHOUT the server-ended mark — the engines would read it as a
+/// client disconnect. A handler that ends a reply itself calls
+/// [`end_by_server`](TokenReceiver::end_by_server), never `close()`.
+impl std::ops::DerefMut for TokenReceiver {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 
 /// Creates a (sender, receiver) pair for one inference request.
 ///
 /// Call once per request; do not share across requests.
 #[must_use]
 pub fn stream_channel() -> (TokenSender, TokenReceiver) {
-    mpsc::channel(CHANNEL_CAPACITY)
+    let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let ended_by_server = Arc::new(AtomicBool::new(false));
+    (
+        TokenSender {
+            inner: tx,
+            ended_by_server: Arc::clone(&ended_by_server),
+        },
+        TokenReceiver {
+            inner: rx,
+            ended_by_server,
+        },
+    )
+}
+
+/// Whether the client of a request has gone (its receiver is dropped) before a blocking engine
+/// (vision, NPU) starts generating for it; logged at INFO when so (r092-rcA O1). Those engines'
+/// one generate call cannot be stopped during its prefill — the token callback that notices a
+/// disconnect fires only on decoded text — so this check, right before the call, is the one
+/// cancel point a queued request has.
+pub fn client_gone_before_generate(token_tx: &TokenSender, model_id: &str, engine: &str) -> bool {
+    let gone = token_tx.is_closed();
+    if gone {
+        tracing::info!(
+            model_id,
+            engine,
+            "client disconnected before its generation started — skipped"
+        );
+    }
+    gone
 }
 
 /// The events of one request as a `Stream` that ends right after the terminal `Done` — not when
@@ -118,6 +201,35 @@ pub fn until_done(rx: TokenReceiver) -> impl futures_util::Stream<Item = StreamE
         let event = rx.recv().await?;
         let done = matches!(event, StreamEvent::Done(_));
         Some((event, (rx, done)))
+    })
+}
+
+/// [`until_done`] mapped through `step`, which turns each event into frames and says whether the
+/// response is complete. The stream ends after the terminal `Done`, or right after the event
+/// `step` marks as the end (r092-rcB P1: a client stop cut the reply) — and then the receiver
+/// is dropped at once, so the engine sees a closed channel and stops generating (the CB
+/// closed-channel sweep; the vision / NPU token callback's stop on a failed send).
+pub fn frames_until_end<S, T, F>(
+    rx: TokenReceiver,
+    state: S,
+    step: F,
+) -> impl futures_util::Stream<Item = Vec<T>>
+where
+    F: FnMut(&mut S, StreamEvent) -> (Vec<T>, bool),
+{
+    futures_util::stream::unfold(Some((rx, state, step)), |slot| async move {
+        let (mut rx, mut state, mut step) = slot?;
+        let event = rx.recv().await?;
+        let done = matches!(event, StreamEvent::Done(_));
+        let (frames, end) = step(&mut state, event);
+        // On the end, `rx` and `state` drop here, before the frames reach the client. A step's
+        // end before `Done` is a server-side stop cut: the receiver goes marked (r092-rp item 2).
+        if end && !done {
+            rx.end_by_server();
+            return Some((frames, None));
+        }
+        let next = (!done).then_some((rx, state, step));
+        Some((frames, next))
     })
 }
 
@@ -135,6 +247,57 @@ mod tests {
     //   Identical to #[test] but spins up a Tokio runtime for the
     //   test function. Required whenever the test uses .await.
     //   Without it: "async fn used as test without runtime" compile error.
+
+    /// r092-rp item 2: `end_by_server` closes the channel with the mark set; a plain drop (a
+    /// client disconnect) closes it unmarked.
+    #[test]
+    fn end_by_server_marks_the_closed_channel_and_a_drop_does_not() {
+        let (tx, rx) = stream_channel();
+        assert!(!tx.ended_by_server());
+        rx.end_by_server();
+        assert!(tx.is_closed() && tx.ended_by_server());
+        assert!(
+            tx.clone().ended_by_server(),
+            "every sender clone sees the mark"
+        );
+        let (tx, rx) = stream_channel();
+        drop(rx);
+        assert!(tx.is_closed() && !tx.ended_by_server());
+    }
+
+    /// r092-rp item 2: `frames_until_end` marks the receiver when a step ends the response
+    /// before `Done` (a stop cut); a response that ends at `Done`, or whose stream the client
+    /// dropped, leaves it unmarked.
+    #[tokio::test]
+    async fn frames_until_end_marks_only_a_step_end_before_done() {
+        use futures_util::StreamExt;
+        for (cut_at, want) in [(Some(1), true), (None, false)] {
+            let (tx, rx) = stream_channel();
+            for t in ["a", "b", "c"] {
+                tx.send(StreamEvent::Token(t.into(), 1)).await.unwrap();
+            }
+            tx.send(StreamEvent::Done(FinishReason::Stop))
+                .await
+                .unwrap();
+            let mut seen = 0usize;
+            let frames: Vec<Vec<usize>> = frames_until_end(rx, (), move |(), _| {
+                seen += 1;
+                (vec![seen], cut_at == Some(seen))
+            })
+            .collect()
+            .await;
+            assert_eq!(frames.len(), cut_at.unwrap_or(4));
+            assert!(tx.is_closed());
+            assert_eq!(tx.ended_by_server(), want, "cut_at {cut_at:?}");
+        }
+        // The client drops the response stream mid-way: unmarked.
+        let (tx, rx) = stream_channel();
+        tx.send(StreamEvent::Token("a".into(), 1)).await.unwrap();
+        let mut s = Box::pin(frames_until_end(rx, (), |(), _| (vec![()], false)));
+        assert!(s.next().await.is_some());
+        drop(s);
+        assert!(tx.is_closed() && !tx.ended_by_server());
+    }
 
     /// Tokens sent on the sender arrive on the receiver in order.
     ///
@@ -223,5 +386,14 @@ mod tests {
             matches!(event, StreamEvent::Token(t, _) if t == "from_thread"),
             "token sent via blocking_send must arrive on the async receiver"
         );
+    }
+
+    /// r092-rcA O1: the vision/NPU pre-generate check sees a dropped receiver, and only that.
+    #[test]
+    fn client_gone_before_generate_sees_only_a_dropped_receiver() {
+        let (tx, rx) = stream_channel();
+        assert!(!client_gone_before_generate(&tx, "m", "vision"));
+        drop(rx);
+        assert!(client_gone_before_generate(&tx, "m", "vision"));
     }
 }

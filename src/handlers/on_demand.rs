@@ -139,9 +139,13 @@ pub(crate) fn streaming_wait_slot<T>(
     model: &str,
     first: &Result<T, ModelError>,
 ) -> Option<WaiterSlot> {
+    // W3 (fix round M2): an up-front memory refusal (never-fit, or r092-nf's live-only "does not
+    // fit now") or a failure due for replay is answered as an HTTP
+    // error (status + `Retry-After`), not as a frame inside a committed `200` SSE body.
     if matches!(first, Err(ModelError::NotLoaded | ModelError::Loading))
         && mm.on_demand_wait_applies(model)
         && mm.on_demand_stall_answer(model).is_none()
+        && !mm.on_demand_early_failure_pending(model)
     {
         mm.try_on_demand_waiter_slot()
     } else {
@@ -1118,6 +1122,167 @@ mod tests {
             "no load"
         );
         assert_eq!(mm.on_demand_waiters(), 0);
+    }
+
+    /// A chat request to [`TEXT`], streaming or not.
+    fn chat(stream: bool) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "model": TEXT,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": stream,
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    }
+
+    /// Fix round M2: with a wait configured, a streaming request whose early W3 answer is due
+    /// gets it as the HTTP error (status, headers), not as a frame in a committed `200` SSE body
+    /// — same as the non-streaming request. Here: a failed background load replayed (500), and a
+    /// model that can never fit (503 `insufficient_memory`).
+    #[tokio::test]
+    async fn w3_early_answers_are_http_errors_streaming_or_not() {
+        for stream in [true, false] {
+            let (app, mm, _) = app_with(&[TEXT], LONG, None, true, false, None).await;
+            assert_eq!(mm.request_on_demand_load(TEXT), OnDemandLoad::Loading);
+            until("the background load failed", || {
+                mm.on_demand_early_failure_pending(TEXT)
+            })
+            .await;
+            let (status, headers, body) = send(&app, chat(stream)).await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{stream}: {body}"
+            );
+            assert!(
+                !headers
+                    .get("content-type")
+                    .is_some_and(|v| v.to_str().unwrap_or("").contains("event-stream")),
+                "{stream}: not an SSE body"
+            );
+            assert!(body.contains("failed to load"), "{stream}: {body}");
+        }
+
+        for stream in [true, false] {
+            let mut cfg = crate::model_manager::tests::make_config(&[(TEXT, 50.0)], 40.0);
+            cfg.models.get_mut(TEXT).unwrap().policy.load = LoadPolicy::OnDemand;
+            let mm = Arc::new(
+                ModelManager::new(cfg, Arc::new(MockEngineFactory::default()))
+                    .await
+                    .unwrap(),
+            );
+            mm.set_on_demand_wait_for_test(LONG);
+            let app = crate::create_router(AppState::new().with_model_manager(Arc::clone(&mm)));
+            let (status, _, body) = send(&app, chat(stream)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{stream}: {body}");
+            assert!(body.contains("insufficient_memory"), "{stream}: {body}");
+            assert!(body.contains("can never fit"), "{stream}: {body}");
+        }
+    }
+
+    /// r092-nf: [`TEXT`] on demand on the shared `system` domain (an iGPU), weights 2 GB + KV
+    /// 1 GB, 1 GB kept free for the OS; `budget` = `system_ram_budget_gb`. The test thread's live
+    /// `MemAvailable` is played by the caller (`FakeLiveAvail`).
+    async fn system_app(budget: Option<f64>, wait: Duration) -> (Router, Arc<ModelManager>) {
+        let mut cfg = crate::model_manager::tests::make_config(&[(TEXT, 2.0)], 40.0);
+        cfg.device = "GPU.1".to_owned();
+        cfg.default_kv_cache_gb = 1.0;
+        cfg.system_ram_reservation_gb = Some(1.0);
+        cfg.system_ram_budget_gb = budget;
+        cfg.domain_budgets
+            .insert(crate::device_inventory::DOMAIN_SYSTEM.to_owned(), 40.0);
+        let e = cfg.models.get_mut(TEXT).unwrap();
+        e.policy.device = Some("GPU.0".to_owned());
+        e.policy.load = LoadPolicy::OnDemand;
+        let mm = Arc::new(
+            ModelManager::new_with_inventory(
+                cfg,
+                Arc::new(MockEngineFactory::default()),
+                Arc::new(crate::model_manager::tests::fleet_inventory()),
+            )
+            .await
+            .unwrap(),
+        );
+        mm.set_on_demand_wait_for_test(wait);
+        mm.set_keep_alive_for_test(Duration::from_millis(20));
+        let app = crate::create_router(AppState::new().with_model_manager(Arc::clone(&mm)));
+        (app, mm)
+    }
+
+    /// Whether a response is an SSE body.
+    fn is_sse(headers: &HeaderMap) -> bool {
+        headers
+            .get("content-type")
+            .is_some_and(|v| v.to_str().unwrap_or("").contains("event-stream"))
+    }
+
+    /// r092-nf (finding F1, owner O1): an on-demand load refused only by **live** free memory
+    /// (total RAM, 64 GB here, would hold the 3 GB load; 3 GB is free now, 1 GB must stay free)
+    /// is answered up front on every path — wait 0 or not, streaming or not: an HTTP
+    /// `503 insufficient_memory` (never an SSE body) with `Retry-After: 5` and the "does not fit
+    /// now" text, no "never", and no load started.
+    #[tokio::test]
+    async fn a_live_memory_shortfall_is_answered_with_retry_after_not_never() {
+        let _ram = crate::model_manager::tests::FakeLiveAvail::set(3.0);
+        let _total = crate::model_manager::tests::FakeMemTotal::set(64.0);
+        for wait in [LONG, Duration::ZERO] {
+            let (app, mm) = system_app(None, wait).await;
+            assert!(mm.on_demand_early_failure_pending(TEXT), "{wait:?}");
+            for stream in [false, true, false] {
+                let (status, headers, body) = send(&app, chat(stream)).await;
+                let at = format!("{wait:?} stream {stream}: {body}");
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{at}");
+                assert!(!is_sse(&headers), "{at}");
+                assert_eq!(headers.get(header::RETRY_AFTER).unwrap(), "5", "{at}");
+                assert!(body.contains("insufficient_memory"), "{at}");
+                assert!(
+                    body.contains(crate::model_manager::LIVE_SHORT_PHRASE),
+                    "{at}"
+                );
+                assert!(body.contains("limited by live free memory"), "{at}");
+                assert!(!body.contains("never"), "{at}");
+            }
+            assert_eq!(mm.load_ends_for_test(TEXT), (0, false), "no load started");
+            assert!(
+                state_of(&mm, TEXT).is_some_and(|s| s.contains("NotLoaded")),
+                "{wait:?}"
+            );
+        }
+    }
+
+    /// r092-nf: past the static ceiling (`system_ram_budget_gb` 3 GB holds no 3 GB load with
+    /// 1 GB kept free) the on-demand refusal is still the immediate W3 never-fit answer:
+    /// `503 insufficient_memory`, no `Retry-After`, "can never fit", streaming or not, with
+    /// plenty of live memory.
+    #[tokio::test]
+    async fn a_static_ceiling_shortfall_is_still_never_fit_without_retry_after() {
+        let _ram = crate::model_manager::tests::FakeLiveAvail::set(20.0);
+        let _total = crate::model_manager::tests::FakeMemTotal::set(64.0);
+        for stream in [false, true] {
+            let (app, mm) = system_app(Some(3.0), LONG).await;
+            assert!(mm.on_demand_early_failure_pending(TEXT));
+            let (status, headers, body) = send(&app, chat(stream)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{stream}: {body}");
+            assert!(!is_sse(&headers), "{stream}");
+            assert!(headers.get(header::RETRY_AFTER).is_none(), "{stream}");
+            assert!(body.contains("insufficient_memory"), "{stream}: {body}");
+            assert!(
+                body.contains("can never fit, nothing was evicted"),
+                "{stream}: {body}"
+            );
+            assert!(
+                body.contains("limited by `system_ram_budget_gb` = 3.0 GB"),
+                "{stream}: {body}"
+            );
+            assert!(!body.contains("does not fit now"), "{stream}: {body}");
+            assert_eq!(mm.load_ends_for_test(TEXT).0, 0, "no load was started");
+        }
     }
 
     /// Review R-4: a streaming request that found no free place before its response started

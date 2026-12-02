@@ -869,7 +869,9 @@ fn end_attempt_progress(
             Duration::from_secs(cfg.restart_window_secs),
             abnormal || *outcome == AttemptOutcome::GpuDeadlineKilled,
         );
-        log_restore_plan(&drops, restore.handed.as_deref());
+        // Only for the wording of a `None` hand-over (which of the two fresh-start causes).
+        let in_preload_phase = progress_models(&contents).in_preload_phase;
+        log_restore_plan(&drops, restore.handed.as_deref(), in_preload_phase);
     } else {
         restore.handed = None;
         restore.handed_at.clear();
@@ -877,8 +879,25 @@ fn end_attempt_progress(
     let _ = std::fs::remove_file(progress);
 }
 
-/// Log [`plan_restore`]'s drops and hand-over (one WARN per drop).
-fn log_restore_plan(drops: &[RestoreDrop], handed: Option<&[String]>) {
+/// The INFO line for a `None` hand-over ([`plan_restore_after`]'s fresh start): the crashed
+/// worker crashed inside its preload phase, or no restorable model was ever Ready in it
+/// (`model_ready` is written only for `Eager` and `preload` models, so an on-demand model that
+/// was Ready does not count — by design, it loads again on its next request). The second
+/// message also covers a worker that crashed before its preload phase began: nothing was Ready
+/// then either, so the text still holds.
+fn fresh_restore_message(in_preload_phase: bool) -> &'static str {
+    if in_preload_phase {
+        "respawn restore: the crashed worker had not finished its preload - the next worker loads \
+         the full preload"
+    } else {
+        "respawn restore: no restorable (Eager or preload) model was Ready; on-demand models load \
+         on their next request - the next worker loads the full preload"
+    }
+}
+
+/// Log [`plan_restore`]'s drops and hand-over (one WARN per drop). `in_preload_phase` (the
+/// crashed worker's progress file) only picks the wording of a `None` hand-over.
+fn log_restore_plan(drops: &[RestoreDrop], handed: Option<&[String]>, in_preload_phase: bool) {
     for drop in drops {
         match drop {
             RestoreDrop::RestoreNeverReady(id) => tracing::warn!(
@@ -903,10 +922,7 @@ fn log_restore_plan(drops: &[RestoreDrop], handed: Option<&[String]>) {
         }
     }
     match handed {
-        None => tracing::info!(
-            "respawn restore: the crashed worker had not finished its preload (or had nothing \
-             Ready) - the next worker loads the full preload"
-        ),
+        None => tracing::info!("{}", fresh_restore_message(in_preload_phase)),
         Some([]) => tracing::info!(
             "respawn restore: nothing was loaded at the crash - the next worker restores nothing \
              and skips the preload"
@@ -1944,6 +1960,36 @@ mod tests {
         );
         assert!(drops.is_empty());
         assert_eq!(st.handed, Some(vec!["a".to_owned()]));
+    }
+
+    /// W6b: a `None` hand-over says which fresh-start cause it was. Only on-demand models Ready
+    /// (no `model_ready` line — the W6 crash) is not "had not finished its preload".
+    #[test]
+    fn restore_plan_fresh_start_message_names_its_cause() {
+        let on_demand_only = "preload_phase_started\npreload_phase_done\n\
+                              load_started lcm\nload_ended lcm\n";
+        let mut st = super::RestoreState::default();
+        super::plan_restore(on_demand_only, &mut st, Instant::now(), W);
+        assert_eq!(st.handed, None);
+        let in_preload = super::progress_models(on_demand_only).in_preload_phase;
+        assert!(!in_preload);
+        assert_eq!(
+            super::fresh_restore_message(in_preload),
+            "respawn restore: no restorable (Eager or preload) model was Ready; on-demand models \
+             load on their next request - the next worker loads the full preload"
+        );
+
+        let mid_preload = "preload_phase_started\npreload_model a\nmodel_ready a\n";
+        let mut st = super::RestoreState::default();
+        super::plan_restore(mid_preload, &mut st, Instant::now(), W);
+        assert_eq!(st.handed, None);
+        let in_preload = super::progress_models(mid_preload).in_preload_phase;
+        assert!(in_preload);
+        assert_eq!(
+            super::fresh_restore_message(in_preload),
+            "respawn restore: the crashed worker had not finished its preload - the next worker \
+             loads the full preload"
+        );
     }
 
     /// C27 F1: a restored model resident at a crash after the restart window of its hand-over is

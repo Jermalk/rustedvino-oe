@@ -65,6 +65,50 @@ pub enum ModelKind {
 }
 
 impl ModelKind {
+    /// The kind in words for a client message (r092-rcA W2), e.g. `"speech-to-text"`.
+    #[must_use]
+    pub fn client_words(self) -> &'static str {
+        match self {
+            Self::TextGen => "text-generation",
+            Self::Vision => "vision",
+            Self::Embedding => "embedding",
+            Self::Stt => "speech-to-text",
+            Self::Tts => "text-to-speech",
+            Self::ImageGen => "image-generation",
+            Self::Reranking => "reranking",
+            Self::Decision => "decision",
+        }
+    }
+
+    /// [`client_words`](Self::client_words) with its indefinite article ("a speech-to-text",
+    /// "an embedding"), for a refusal's "model 'x' is … model".
+    #[must_use]
+    pub fn client_words_with_article(self) -> String {
+        let words = self.client_words();
+        let article = if words.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        };
+        format!("{article} {words}")
+    }
+
+    /// The route that serves this kind (r092-rcA W2), named in the refusal another route gives
+    /// it. Speech-to-text also serves `/v1/audio/translations`; image generation also
+    /// `/v1/images/edits`.
+    #[must_use]
+    pub fn serving_route(self) -> &'static str {
+        match self {
+            Self::TextGen | Self::Vision => "/v1/chat/completions",
+            Self::Embedding => "/v1/embeddings",
+            Self::Stt => "/v1/audio/transcriptions",
+            Self::Tts => "/v1/audio/speech",
+            Self::ImageGen => "/v1/images/generations",
+            Self::Reranking => "/v1/rerank",
+            Self::Decision => "/v1/systemone",
+        }
+    }
+
     /// Stable lowercase identifier for the `kind` Prometheus label and
     /// structured-log fields. Internal observability only — never a
     /// `/v1/models` wire field. Kept as a `match` so a future variant forces
@@ -320,8 +364,13 @@ impl EngineHandleKind {
     /// implements an explicit flag today; the single-stream kinds rely on the
     /// command-channel drop plus the manager's bounded join to stop in time.
     pub fn request_shutdown(&self) {
-        if let Self::TextGen(h) = self {
-            h.request_shutdown();
+        match self {
+            Self::TextGen(h) => h.request_shutdown(),
+            // X2 (r092-adm): the VLM engine stops at its next streamer chunk. Its forced eviction
+            // still waits for the thread (`aborts_on_shutdown` stays `false`): the vision encode
+            // and prefill before the first chunk cannot be interrupted.
+            Self::Vision(h) => h.request_shutdown(),
+            _ => {}
         }
         // NpuTextGen: no explicit shutdown flag — channel drop on thread exit suffices.
     }

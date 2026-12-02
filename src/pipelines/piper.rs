@@ -121,11 +121,21 @@ pub const ESPEAK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// # Errors
 /// espeak-ng missing from PATH, exiting non-zero, or not answering in time.
 pub fn espeak_cli(voice: &str, text: &str) -> anyhow::Result<String> {
+    run_espeak(voice, text, "Piper voices")
+}
+
+/// The one espeak-ng runner, shared by Piper and Kokoro (`crate::pipelines::kokoro`):
+/// `espeak-ng -v <voice> -q --ipa`, text on stdin, bounded by [`ESPEAK_TIMEOUT`].
+/// `needed_by` names the backend in the "espeak-ng missing" error (e.g. `"Piper voices"`).
+///
+/// # Errors
+/// espeak-ng missing from PATH, exiting non-zero, or not answering in time.
+pub(crate) fn run_espeak(voice: &str, text: &str, needed_by: &str) -> anyhow::Result<String> {
     let mut cmd = std::process::Command::new("espeak-ng");
     cmd.args(["-v", voice, "-q", "--ipa"]);
     let out = run_with_deadline(cmd, text.as_bytes(), ESPEAK_TIMEOUT).map_err(|e| match e {
         ChildError::Spawn(e) => anyhow::anyhow!(
-            "running espeak-ng: {e} — Piper voices need espeak-ng installed and on PATH (from \
+            "running espeak-ng: {e} — {needed_by} need espeak-ng installed and on PATH (from \
              your system's package manager or espeak-ng's own releases); it runs as a separate \
              program, never linked"
         ),
@@ -296,7 +306,8 @@ fn split_clauses(text: &str) -> Vec<(String, Option<char>)> {
 /// Normalize the CLI's IPA toward what Piper's own espeak build emits: one
 /// line, single spaces, `(lang)` switch flags removed, and — for Vietnamese —
 /// the tone digits `1`/`7` the CLI adds (measured on the reference sentences).
-fn clean_ipa(voice: &str, raw: &str) -> String {
+/// Kokoro (`crate::pipelines::kokoro`) uses the same cleanup for its chunks.
+pub(crate) fn clean_ipa(voice: &str, raw: &str) -> String {
     let mut s = String::with_capacity(raw.len());
     let mut depth = 0u32;
     for ch in raw.chars() {

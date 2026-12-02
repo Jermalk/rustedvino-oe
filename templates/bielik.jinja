@@ -1,0 +1,101 @@
+{#- Control tags (<|im_start|>, <|im_end|>, <think>, </think>, <tool_call>,
+    </tool_call>) inside system, user and tool text are escaped with a zero-width
+    space after "<", so pasted or tool-returned markup cannot become a real control
+    token (new turn, role or tool call). Assistant history is left as is.
+    sanitize_input=false restores the previous raw behaviour. -#}
+{%- set sanitize_input = sanitize_input if sanitize_input is defined else true %}
+{%- macro sanitize(text) -%}
+    {%- if sanitize_input -%}
+        {{- text | replace("<|im_start|>", "<​|im_start|>") | replace("<|im_end|>", "<​|im_end|>") | replace("<think>", "<​think>") | replace("</think>", "<​/think>") | replace("<tool_call>", "<​tool_call>") | replace("</tool_call>", "<​/tool_call>") -}}
+    {%- else -%}
+        {{- text -}}
+    {%- endif -%}
+{%- endmacro %}
+
+{%- if messages[0]["role"] == "system" %}
+    {%- set system_message = sanitize(messages[0]["content"]) if messages[0]["content"] is string else messages[0]["content"] %}
+    {%- set loop_messages = messages[1:] %}
+{%- else %}
+    {%- set loop_messages = messages %}
+{%- endif %}
+
+{%- if not tools is defined %}
+    {%- set tools = none %}
+{%- endif %}
+
+{%- if enable_thinking %}
+    {%- if not system_message is defined %}
+        {%- set system_message = "" %}
+    {%- else %}
+        {%- set system_message = system_message + "\n\n" %}
+    {%- endif %}
+
+    {%- set system_message = system_message + "
+    Twoim zadaniem jest dokładne przeanalizowanie pytań krok po kroku, wyraźnie pokazując swój proces rozumowania przed udzieleniem ostatecznej odpowiedzi.
+    Ustrukturyzuj swoją odpowiedź w następujący sposób:
+    użyj znaczników <think> i </think>, aby pokazać szczegółowe etapy rozumowania,
+    w tym analizę, podsumowanie, burzę mózgów, weryfikację dokładności,
+    poprawę błędów i ponowne przeanalizowanie wcześniejszych punktów, np. <think>{myśli krok po kroku}</think>.
+    Następnie wyraźnie przedstaw ostateczną, dokładną odpowiedź w oparciu o swoje rozumowanie. Odpowiadaj w języku polskim.
+    " %}
+{%- endif %}
+
+{{- bos_token }}
+
+{%- if tools is not none %}
+    {{- "<|im_start|>system\n" }}
+    {%- if system_message is defined %}
+        {{- system_message | trim }}
+        {{- "\n\n" }}
+    {%- endif %}
+    {{- "You are provided with tool signatures that you can use to assist with the user's query. " }}
+    {%- if tool_choice is defined and tool_choice == "required" %}
+    {{- "You MUST invoke at least one tool to respond to the user's query. Do not answer without calling a tool first.\n" }}
+    {%- else %}
+    {{- "You do not have to use a tool if you can respond adequately without it. " }}
+    {{- "Do not make assumptions about the values to use in tool calls. " }}
+    {{- "If the user's message is missing required parameters or if you do not have an appropriate tool to fulfill the request, inform the user or ask for clarification instead of attempting to call any tools.\n\n" }}
+    {%- endif %}
+    {{- "If you decide to invoke a tool, you MUST use the following JSON format:\n" }}
+    {{- "`<tool_call>{\"name\": <tool-name>, \"arguments\": <args-dict>}</tool_call>`\n\n" }}
+    {{- "Below is a list of tools in JSON format that you can invoke:" }}
+    {%- for t in tools %}
+        {{- "\n\n" }}
+        {{- t | tojson(indent=4) }}
+    {%- endfor %}
+    {{- "\n" }}
+    {{- "<|im_end|>\n" }}
+{%- elif system_message is defined %}
+{{- "<|im_start|>system\n" + system_message | trim + "<|im_end|>\n" }}
+{%- endif %}
+
+{%- for message in loop_messages %}
+    {%- if message["role"] == "user" %}
+        {{- "<|im_start|>user\n" + (sanitize(message["content"]) if message["content"] is string else message["content"]) + "<|im_end|>\n"}}
+    {%- elif message.tool_calls is defined and message.tool_calls is not none %}
+        {%- set content = message["content"] if message["content"] else "" %}
+        {{- "<|im_start|>assistant\n" + content }}
+        {%- for tool_call in message.tool_calls %}
+            {{- '<tool_call>{"name": "' + tool_call.function["name"] + '", "arguments": ' + tool_call.function["arguments"] | tojson + '}</tool_call>\n'}}
+        {%- endfor %}
+        {{- "<|im_end|>\n" }}
+    {%- elif message["role"] == "assistant" %}
+        {{- "<|im_start|>assistant\n" + message["content"] + "<|im_end|>\n"}}
+    {%- elif message["role"] == "tool_results" or message["role"] == "tool" or message["role"] == "function" %}
+        {%- if message.content is defined and message.content.content is defined %}
+            {%- set content = message.content.content %}
+        {%- else %}
+            {%- set content = message.content %}
+        {%- endif %}
+        {{- "<|im_start|>tool\n" + sanitize(content|string) + "<|im_end|>\n" }}
+    {%- else %}
+        {{- raise_exception("Only user and assistant and tool_results and tool and function roles are supported, with the exception of an initial optional system message!") }}
+    {%- endif %}
+{%- endfor %}
+
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and not enable_thinking %}
+    {{- "<think>\n\n</think>\n\n"}}
+    {%- endif %}
+{%- endif %}

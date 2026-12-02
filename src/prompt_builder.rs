@@ -24,7 +24,9 @@
 //   "no matches" — never panicking, never violating the lint.
 // ============================================================
 
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 use chrono::Local;
 use minijinja::{AutoEscape, Environment, Value as JinjaValue, context};
@@ -311,14 +313,15 @@ fn parse_json_lenient<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, se
 /// Generate an `OpenAI`-style tool-call id: `"call_"` + 8 lowercase hex.
 ///
 /// Deterministic in its inputs (uses the fixed-key `DefaultHasher`, not the
-/// randomised `RandomState`), so the same call content yields the same id —
-/// convenient for tests. `index` is mixed in so two *identical* calls in one
-/// response still get distinct ids. Uniqueness only needs to hold within a
-/// single response (the client correlates `tool_calls[i].id` with its `tool`
-/// reply), which this satisfies.
-fn gen_call_id(index: usize, name: &str, arguments: &str) -> String {
+/// randomised `RandomState`), so tests that fix `salt` can pin ids. `salt` is
+/// per request ([`call_id_salt`], 0.9.2): without it the same call in two
+/// requests got the same id, so a multi-turn history could carry duplicate ids.
+/// `index` is mixed in so two *identical* calls in one response still get
+/// distinct ids.
+fn gen_call_id(salt: u64, index: usize, name: &str, arguments: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    salt.hash(&mut hasher);
     index.hash(&mut hasher);
     name.hash(&mut hasher);
     arguments.hash(&mut hasher);
@@ -363,7 +366,170 @@ impl serde_json::ser::Formatter for PyJsonFormatter {
 /// `tojson` filter override producing Python-`json.dumps`-compatible output
 /// (spaced separators, insertion-order keys, no Unicode/HTML escaping) so the
 /// rendered prompt byte-matches HF `apply_chat_template`.
-fn tojson_py(value: &JinjaValue) -> Result<JinjaValue, minijinja::Error> {
+///
+/// r092-sp (W8 (5)): HF's `tojson(x, ensure_ascii=False, indent=None, separators=None,
+/// sort_keys=False)` keyword arguments are honoured as Python's `json.dumps` would; any other
+/// keyword is an error (`minijinja`'s unused-kwargs check). No keyword: the original path.
+#[allow(clippy::needless_pass_by_value)] // minijinja passes filter kwargs by value
+fn tojson_py(
+    value: &JinjaValue,
+    kwargs: minijinja::value::Kwargs,
+) -> Result<JinjaValue, minijinja::Error> {
+    let opts = PyDumpsOptions::from_kwargs(&kwargs)?;
+    kwargs.assert_all_used()?;
+    if let Some(opts) = opts {
+        let v = serde_json::to_value(value).map_err(|e| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                "tojson serialization failed",
+            )
+            .with_source(e)
+        })?;
+        let mut out = String::new();
+        py_dumps(&v, &opts, 0, &mut out);
+        return Ok(JinjaValue::from(out));
+    }
+    tojson_py_default(value)
+}
+
+/// Python `json.dumps` options from HF `tojson` keyword arguments.
+struct PyDumpsOptions {
+    /// `indent`: `None` = one line; else the per-level indent string (an int `n` = `n` spaces).
+    indent: Option<String>,
+    item_sep: String,
+    key_sep: String,
+    ensure_ascii: bool,
+    sort_keys: bool,
+}
+
+impl PyDumpsOptions {
+    /// `None` when no keyword was given (the caller keeps the original formatter).
+    fn from_kwargs(kwargs: &minijinja::value::Kwargs) -> Result<Option<Self>, minijinja::Error> {
+        let bad = |what: &str| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("tojson: {what}"),
+            )
+        };
+        let known = ["indent", "ensure_ascii", "separators", "sort_keys"];
+        if !kwargs.args().any(|k| known.contains(&k)) {
+            return Ok(None);
+        }
+        let indent = match kwargs.get::<Option<JinjaValue>>("indent")? {
+            None => None,
+            Some(v) if v.is_none() || v.is_undefined() => None,
+            Some(v) => {
+                if let Some(s) = v.as_str() {
+                    Some(s.to_owned())
+                } else {
+                    let n = i64::try_from(v.clone())
+                        .map_err(|_| bad("indent must be an integer, a string or none"))?;
+                    Some(" ".repeat(usize::try_from(n.max(0)).unwrap_or(0)))
+                }
+            }
+        };
+        let (mut item_sep, mut key_sep) = if indent.is_some() {
+            (",".to_owned(), ": ".to_owned())
+        } else {
+            (", ".to_owned(), ": ".to_owned())
+        };
+        if let Some(seps) = kwargs.get::<Option<JinjaValue>>("separators")?
+            && !seps.is_none()
+            && !seps.is_undefined()
+        {
+            let parts: Vec<String> = seps
+                .try_iter()
+                .map_err(|_| bad("separators must be a pair of strings"))?
+                .map(|p| p.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| bad("separators must be a pair of strings"))?;
+            let [i, k] = <[String; 2]>::try_from(parts)
+                .map_err(|_| bad("separators must be a pair of strings"))?;
+            item_sep = i;
+            key_sep = k;
+        }
+        let ensure_ascii = kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
+        let sort_keys = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+        Ok(Some(Self {
+            indent,
+            item_sep,
+            key_sep,
+            ensure_ascii,
+            sort_keys,
+        }))
+    }
+}
+
+/// Python `json.dumps(v, …)` for `opts` (indent, separators, `ensure_ascii`, `sort_keys`).
+fn py_dumps(v: &serde_json::Value, opts: &PyDumpsOptions, level: usize, out: &mut String) {
+    use serde_json::Value;
+    let newline = |out: &mut String, level: usize| {
+        if let Some(ind) = &opts.indent {
+            out.push('\n');
+            for _ in 0..level {
+                out.push_str(ind);
+            }
+        }
+    };
+    match v {
+        Value::Array(items) if !items.is_empty() => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(&opts.item_sep);
+                }
+                newline(out, level + 1);
+                py_dumps(item, opts, level + 1, out);
+            }
+            newline(out, level);
+            out.push(']');
+        }
+        Value::Object(map) if !map.is_empty() => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            if opts.sort_keys {
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+            }
+            out.push('{');
+            for (i, (k, val)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push_str(&opts.item_sep);
+                }
+                newline(out, level + 1);
+                py_string(k, opts.ensure_ascii, out);
+                out.push_str(&opts.key_sep);
+                py_dumps(val, opts, level + 1, out);
+            }
+            newline(out, level);
+            out.push('}');
+        }
+        Value::String(s) => py_string(s, opts.ensure_ascii, out),
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// A JSON string literal as Python writes it (`ensure_ascii`: every non-ASCII char as
+/// `\uXXXX`, astral ones as a surrogate pair).
+fn py_string(s: &str, ensure_ascii: bool, out: &mut String) {
+    let quoted = serde_json::Value::String(s.to_owned()).to_string();
+    if !ensure_ascii {
+        out.push_str(&quoted);
+        return;
+    }
+    for c in quoted.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{u:04x}");
+            }
+        }
+    }
+}
+
+/// The original `tojson` (no keyword arguments): `json.dumps(x, ensure_ascii=False)`.
+fn tojson_py_default(value: &JinjaValue) -> Result<JinjaValue, minijinja::Error> {
     let mut buf = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, PyJsonFormatter);
     value.serialize(&mut ser).map_err(|e| {
@@ -401,6 +567,11 @@ fn tojson_py(value: &JinjaValue) -> Result<JinjaValue, minijinja::Error> {
 ///   * **pycompat method callback** — HF templates call Python string methods
 ///     (`.split`, `.strip`, `.startswith`, …) that minijinja core lacks;
 ///     `minijinja-contrib`'s `pycompat` supplies them.
+///
+/// The N1 retry with string tool-call `arguments` applies here too, but its one-per-model
+/// WARN is keyed `"unknown"` (shared by every caller of this function and of
+/// [`build_prompt_with_kwargs`]); a caller whose messages can carry tool-call history should
+/// use [`build_prompt_for_model`], which names the model.
 ///
 /// # Errors
 /// Returns an error if the template fails to compile or to render (e.g. a
@@ -478,6 +649,9 @@ impl TemplateKwargs {
 /// [`build_prompt`] with every allowlisted thinking variable ([`TemplateKwargs`]) instead of
 /// `enable_thinking` alone.
 ///
+/// Like [`build_prompt`], its N1 WARN is keyed `"unknown"`; with tool-call history use
+/// [`build_prompt_for_model`].
+///
 /// # Errors
 /// As [`build_prompt`].
 pub fn build_prompt_with_kwargs<M: Serialize>(
@@ -489,6 +663,113 @@ pub fn build_prompt_with_kwargs<M: Serialize>(
     kwargs: &TemplateKwargs,
     model_identity: Option<&str>,
 ) -> anyhow::Result<String> {
+    let outcome = render_prompt_at(
+        messages,
+        tools,
+        template,
+        eos_token,
+        bos_token,
+        kwargs,
+        model_identity,
+        Local::now().fixed_offset(),
+    );
+    finish_render(outcome, None, string_arguments_warned()).0
+}
+
+/// The chat route's [`build_prompt_with_kwargs`] (no `model_identity` override), naming the
+/// model `model_id` for the one-per-model WARN when its template needed the N1 retry with
+/// string tool-call `arguments`.
+///
+/// # Errors
+/// As [`build_prompt`].
+pub fn build_prompt_for_model<M: Serialize>(
+    model_id: &str,
+    messages: &[M],
+    tools: Option<&[serde_json::Value]>,
+    template: &str,
+    eos_token: &str,
+    bos_token: &str,
+    kwargs: &TemplateKwargs,
+) -> anyhow::Result<String> {
+    build_prompt_for_model_logged(
+        model_id, messages, tools, template, eos_token, bos_token, kwargs,
+    )
+    .0
+}
+
+/// [`build_prompt_for_model`], also returning whether this call logged the N1 WARN (tests).
+fn build_prompt_for_model_logged<M: Serialize>(
+    model_id: &str,
+    messages: &[M],
+    tools: Option<&[serde_json::Value]>,
+    template: &str,
+    eos_token: &str,
+    bos_token: &str,
+    kwargs: &TemplateKwargs,
+) -> (anyhow::Result<String>, bool) {
+    let outcome = render_prompt_at(
+        messages,
+        tools,
+        template,
+        eos_token,
+        bos_token,
+        kwargs,
+        None,
+        Local::now().fixed_offset(),
+    );
+    finish_render(outcome, Some(model_id), string_arguments_warned())
+}
+
+/// Whether the process-wide N1 WARN set holds `model` (tests of the public and chat paths).
+#[cfg(test)]
+pub(crate) fn string_arguments_warned_for(model: &str) -> bool {
+    string_arguments_warned()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(model)
+}
+
+fn generation_tag_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\{%([-+]?)\s*(end)?generation\s*([-+]?)%\}").ok())
+        .as_ref()
+}
+
+/// Rewrite HF's assistant-mask tags (`{% generation %}` … `{% endgeneration %}`, used by
+/// `transformers`' `return_assistant_tokens_mask`) into a no-op `{% if true %}` … `{% endif %}`,
+/// keeping each tag's `-`/`+` whitespace-control markers, so the block renders exactly as if
+/// the tags were absent. minijinja has no custom block tags, so this is a string pass before
+/// `add_template`. Stock Bielik-11B-v3.1 has six real pairs, all `{%- generation %}`, plus
+/// tags quoted inside `{# #}` comments (rewritten too, harmlessly).
+fn strip_generation_tags(template: &str) -> std::borrow::Cow<'_, str> {
+    let Some(re) = generation_tag_re() else {
+        return std::borrow::Cow::Borrowed(template);
+    };
+    re.replace_all(template, |cap: &regex::Captures<'_>| {
+        let stmt = if cap.get(2).is_some() {
+            "endif"
+        } else {
+            "if true"
+        };
+        format!("{{%{} {stmt} {}%}}", &cap[1], &cap[3])
+    })
+}
+
+/// [`build_prompt_with_kwargs`] with the clock `strftime_now` reads pinned to `now` (tests pin
+/// it; the real path passes the local time).
+#[allow(clippy::too_many_arguments)]
+fn render_prompt_at<M: Serialize>(
+    messages: &[M],
+    tools: Option<&[serde_json::Value]>,
+    template: &str,
+    eos_token: &str,
+    bos_token: &str,
+    kwargs: &TemplateKwargs,
+    model_identity: Option<&str>,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> RenderOutcome {
+    // Declared before `env`: the environment borrows the template source.
+    let template = strip_generation_tags(template);
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| AutoEscape::None);
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -496,15 +777,14 @@ pub fn build_prompt_with_kwargs<M: Serialize>(
     env.add_filter("tojson", tojson_py);
     // `from_json` filter: parse a JSON string back to a structured value.
     // Used by Qwen3-Coder template to unpack tool_call.arguments on round-trips.
+    // A value that is already structured passes through unchanged: the text path hands
+    // templates object `arguments` since 0.9.2 (U3).
     env.add_filter(
         "from_json",
         |value: &JinjaValue| -> Result<JinjaValue, minijinja::Error> {
-            let s = value.as_str().ok_or_else(|| {
-                minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    "from_json requires a string value",
-                )
-            })?;
+            let Some(s) = value.as_str() else {
+                return Ok(value.clone());
+            };
             let parsed: serde_json::Value = serde_json::from_str(s).map_err(|e| {
                 minijinja::Error::new(
                     minijinja::ErrorKind::InvalidOperation,
@@ -516,28 +796,43 @@ pub fn build_prompt_with_kwargs<M: Serialize>(
     );
     // Mistral templates call strftime_now(fmt) to embed today's date in the
     // default system prompt. Standard Jinja2 doesn't have this — it's a
-    // Mistral-specific extension. We supply it via chrono::Local::now().
-    env.add_function("strftime_now", |fmt: String| {
-        Local::now().format(&fmt).to_string()
+    // Mistral-specific extension. We supply it from `now` (the local time on the real path).
+    env.add_function("strftime_now", move |fmt: String| {
+        now.format(&fmt).to_string()
     });
     // Some templates call raise_exception(msg) in error branches (e.g. when an
     // unsupported content block type is encountered). We wire it to a minijinja
     // error so the template render fails with a clear message rather than
     // "unknown function".
+    // r092-rcA D4: the error carries a [`RaiseMarker`] source, so a caller can tell the
+    // template's own refusal from any other render failure ([`TemplateRaised`]).
     env.add_function(
         "raise_exception",
         |msg: String| -> Result<String, minijinja::Error> {
-            Err(minijinja::Error::new(
-                minijinja::ErrorKind::InvalidOperation,
-                msg,
-            ))
+            Err(
+                minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg.clone())
+                    .with_source(RaiseMarker(msg)),
+            )
         },
     );
-    env.add_template("chat", template)
-        .map_err(|e| anyhow::anyhow!("invalid chat template: {e}"))?;
-    let tmpl = env
-        .get_template("chat")
-        .map_err(|e| anyhow::anyhow!("chat template unavailable: {e}"))?;
+    // A template that does not compile is never retried (`renders: 0`).
+    if let Err(e) = env.add_template("chat", &template) {
+        return RenderOutcome {
+            result: Err(anyhow::anyhow!("invalid chat template: {e}")),
+            renders: 0,
+            last_raise: None,
+        };
+    }
+    let tmpl = match env.get_template("chat") {
+        Ok(t) => t,
+        Err(e) => {
+            return RenderOutcome {
+                result: Err(anyhow::anyhow!("chat template unavailable: {e}")),
+                renders: 0,
+                last_raise: None,
+            };
+        }
+    };
 
     // When tools is None we pass UNDEFINED so templates that guard with
     // `{%- if not tools is defined %}` (e.g. Qwen3-Coder) correctly fall
@@ -563,19 +858,359 @@ pub fn build_prompt_with_kwargs<M: Serialize>(
         .preserve_thinking
         .map_or(JinjaValue::UNDEFINED, JinjaValue::from);
     let model_identity_val = model_identity.map_or(JinjaValue::UNDEFINED, JinjaValue::from);
-    let ctx = context! {
-        messages => JinjaValue::from_serialize(messages),
-        tools => tools_val,
-        add_generation_prompt => true,
-        eos_token => eos_token,
-        bos_token => bos_token,
-        enable_thinking => thinking_val,
-        reasoning_effort => reasoning_effort_val,
-        preserve_thinking => preserve_thinking_val,
-        model_identity => model_identity_val,
+    let render = |messages_val: JinjaValue| {
+        let ctx = context! {
+            messages => messages_val,
+            tools => tools_val.clone(),
+            add_generation_prompt => true,
+            eos_token => eos_token,
+            bos_token => bos_token,
+            enable_thinking => thinking_val.clone(),
+            reasoning_effort => reasoning_effort_val.clone(),
+            preserve_thinking => preserve_thinking_val.clone(),
+            model_identity => model_identity_val.clone(),
+        };
+        tmpl.render(ctx)
     };
-    tmpl.render(ctx)
-        .map_err(|e| anyhow::anyhow!("chat template render failed: {e}"))
+    render_with_n1_retry(messages, render)
+}
+
+/// The renders of [`render_prompt_at`]: the mapping `arguments` first, then (N1) once more with
+/// the client's strings when that failed and a mapping was built.
+fn render_with_n1_retry<M: Serialize>(
+    messages: &[M],
+    render: impl Fn(JinjaValue) -> Result<String, minijinja::Error>,
+) -> RenderOutcome {
+    let (messages_val, mapped) = template_messages(messages, ArgumentsShape::Mapping);
+    let first = match render(messages_val) {
+        Ok(prompt) => {
+            return RenderOutcome {
+                result: Ok(prompt),
+                renders: 1,
+                last_raise: None,
+            };
+        }
+        Err(e) => e,
+    };
+    // N1: a template that fails on the mapping (e.g. `'x' + tool_call.arguments`, a type error
+    // for string + map) gets one more render with the client's strings — the pre-U3 shape.
+    // Nothing to retry when no mapping was built; a second failure reports the first error.
+    if !mapped {
+        return RenderOutcome {
+            last_raise: raised_reason(&first),
+            result: Err(render_error(&first)),
+            renders: 1,
+        };
+    }
+    let (messages_val, _) = template_messages(messages, ArgumentsShape::String);
+    match render(messages_val) {
+        Ok(prompt) => RenderOutcome {
+            result: Ok(prompt),
+            renders: 2,
+            last_raise: None,
+        },
+        Err(second) => RenderOutcome {
+            result: Err(render_error(&first)),
+            renders: 2,
+            last_raise: raised_reason(&second),
+        },
+    }
+}
+
+/// The reason a chat template gave in its own `raise_exception(…)` call, when that call is what
+/// failed the render: the [`RaiseMarker`] is looked for along the whole `source()` chain,
+/// because an include, a `super()` block or a recursive loop wraps the original error.
+fn raised_reason(err: &minijinja::Error) -> Option<String> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(marker) = e.downcast_ref::<RaiseMarker>() {
+            return Some(marker.0.clone());
+        }
+        cur = e.source();
+    }
+    None
+}
+
+/// The caller's error for a failed render: the text it always had (`chat template render
+/// failed: …`); a template's own refusal is a [`TemplateRaised`] a caller can downcast to.
+fn render_error(err: &minijinja::Error) -> anyhow::Error {
+    let display = format!("chat template render failed: {err}");
+    match raised_reason(err) {
+        Some(reason) => anyhow::Error::new(TemplateRaised { reason, display }),
+        None => anyhow::anyhow!(display),
+    }
+}
+
+/// The source the server's `raise_exception` attaches to its minijinja error (r092-rcA D4).
+#[derive(Debug)]
+struct RaiseMarker(String);
+
+impl std::fmt::Display for RaiseMarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RaiseMarker {}
+
+/// A render that failed because the chat template itself called `raise_exception(…)` — the
+/// template's author refusing the messages — as opposed to any other render error. Its
+/// `Display` is the render error text callers always showed; [`Self::reason`] is the
+/// template's own message. Reached through `anyhow::Error::downcast_ref`.
+#[derive(Debug)]
+pub struct TemplateRaised {
+    reason: String,
+    display: String,
+}
+
+impl TemplateRaised {
+    /// The message the template passed to `raise_exception`.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl std::fmt::Display for TemplateRaised {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display)
+    }
+}
+
+impl std::error::Error for TemplateRaised {}
+
+/// A pre-flight render of a **vision** request's messages (r092-rcA D4): `Some(reason)` when
+/// the model's chat template refuses them with its own `raise_exception`, so the handler can
+/// answer 400 before it starts a stream. `None` when the render succeeds **or fails any other
+/// way** — `OpenVINO GenAI` renders a vision model's template itself (minja, not minijinja), so
+/// a minijinja-only failure must not refuse a request `GenAI` may serve.
+///
+/// With tool-call history the N1 retry applies: the request is refused only when the render
+/// with the client's string `arguments` (the wire form) raised too; a template that raises on
+/// the mapping but renders the strings is not refused. Logs nothing (no N1 WARN: this render's
+/// prompt is thrown away).
+#[must_use]
+pub fn template_refusal<M: Serialize>(
+    messages: &[M],
+    tools: Option<&[serde_json::Value]>,
+    template: &str,
+    eos_token: &str,
+    bos_token: &str,
+    kwargs: &TemplateKwargs,
+) -> Option<String> {
+    let outcome = render_prompt_at(
+        messages,
+        tools,
+        template,
+        eos_token,
+        bos_token,
+        kwargs,
+        None,
+        Local::now().fixed_offset(),
+    );
+    if outcome.result.is_ok() {
+        return None;
+    }
+    outcome.last_raise
+}
+
+/// What [`render_prompt_at`] did: the prompt (or the first error) and how many times the
+/// template was rendered — `2` with an `Ok` means the N1 retry with string `arguments` was used.
+struct RenderOutcome {
+    result: anyhow::Result<String>,
+    renders: u8,
+    /// On failure, the `raise_exception` reason of the **last** render tried (the string
+    /// `arguments` one after an N1 retry), `None` when that render failed another way.
+    last_raise: Option<String>,
+}
+
+impl RenderOutcome {
+    /// Whether the prompt came from the N1 retry (string `arguments`).
+    fn used_string_arguments(&self) -> bool {
+        self.renders == 2 && self.result.is_ok()
+    }
+}
+
+/// Models whose template needed the N1 string-`arguments` retry, so the WARN is logged once
+/// per model per process.
+fn string_arguments_warned() -> &'static Mutex<HashSet<String>> {
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    WARNED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The prompt of `outcome`, logging the N1 WARN the first time `model_id` needed the retry
+/// (tracked in `warned`). The `bool` is whether this call logged it. Only the model id is
+/// logged — no request content.
+fn finish_render(
+    outcome: RenderOutcome,
+    model_id: Option<&str>,
+    warned: &Mutex<HashSet<String>>,
+) -> (anyhow::Result<String>, bool) {
+    let mut logged = false;
+    if outcome.used_string_arguments() {
+        let model = model_id.unwrap_or("unknown");
+        let first_time = {
+            let mut set = warned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // `contains` first: a model already warned about allocates nothing per request.
+            !set.contains(model) && set.insert(model.to_owned())
+        };
+        if first_time {
+            tracing::warn!(
+                model = %model,
+                "template uses tool-call arguments as a string; rendered with string arguments"
+            );
+            logged = true;
+        }
+    }
+    (outcome.result, logged)
+}
+
+/// A history tool call's `arguments` for the chat template (U3, 0.9.2): the client's JSON
+/// string that holds an object, exposed as a **mapping** (`|items`, `.key`, `is mapping`,
+/// `|tojson`, `in`) whose plain rendering (`{{ x }}`, `|string`, `~`) is the client's original
+/// string, byte for byte — so a template that prints `arguments` bare (gpt-oss harmony) gets
+/// what it got before, and one that iterates it (Qwen3.5/3.6 `arguments|items`) works.
+/// Limitation: `"…" + arguments` is a type error in minijinja (string + map), as for any
+/// mapping; no fleet template does it, and such a render is retried once with the client's
+/// strings (N1, [`render_prompt_at`]).
+#[derive(Debug)]
+struct ToolArguments {
+    raw: String,
+    map: serde_json::Map<String, serde_json::Value>,
+}
+
+impl minijinja::value::Object for ToolArguments {
+    fn repr(self: &std::sync::Arc<Self>) -> minijinja::value::ObjectRepr {
+        minijinja::value::ObjectRepr::Map
+    }
+
+    fn get_value(self: &std::sync::Arc<Self>, key: &JinjaValue) -> Option<JinjaValue> {
+        self.map.get(key.as_str()?).map(JinjaValue::from_serialize)
+    }
+
+    fn enumerate(self: &std::sync::Arc<Self>) -> minijinja::value::Enumerator {
+        minijinja::value::Enumerator::Values(
+            self.map
+                .keys()
+                .map(|k| JinjaValue::from(k.as_str()))
+                .collect(),
+        )
+    }
+
+    fn enumerator_len(self: &std::sync::Arc<Self>) -> Option<usize> {
+        Some(self.map.len())
+    }
+
+    fn render(self: &std::sync::Arc<Self>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+/// The template's `messages` value. Serialised as given, except that every
+/// `tool_calls[].function.arguments` string holding a JSON object becomes a [`ToolArguments`]
+/// mapping (U3), and an empty or whitespace-only one an empty [`ToolArguments`] (R6); any
+/// other `arguments` value is passed as sent. With [`ArgumentsShape::String`] every `arguments`
+/// is passed as sent (the pre-U3 shape, for N1's retry). The `bool` is whether at least one
+/// [`ToolArguments`] was built.
+fn template_messages<M: Serialize>(messages: &[M], shape: ArgumentsShape) -> (JinjaValue, bool) {
+    fn map_value(
+        map: serde_json::Map<String, serde_json::Value>,
+        f: impl Fn(&str, serde_json::Value) -> JinjaValue,
+    ) -> JinjaValue {
+        map.into_iter()
+            .map(|(k, v)| {
+                let jv = f(&k, v);
+                (k, jv)
+            })
+            .collect()
+    }
+    fn mapping(raw: String, map: serde_json::Map<String, serde_json::Value>) -> JinjaValue {
+        JinjaValue::from_object(ToolArguments { raw, map })
+    }
+    fn arguments_value(v: serde_json::Value, mapped: &Cell<bool>) -> JinjaValue {
+        match v {
+            // R6: an empty or whitespace-only string is "no arguments" — an empty mapping, so
+            // `|items` / `from_json|items` templates render it; printed bare it stays the
+            // client's bytes (as R1).
+            // Only JSON's four whitespace characters count (an NBSP-only string stays a string).
+            serde_json::Value::String(raw)
+                if raw
+                    .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                    .is_empty() =>
+            {
+                mapped.set(true);
+                mapping(raw, serde_json::Map::new())
+            }
+            serde_json::Value::String(raw) => match serde_json::from_str(&raw) {
+                Ok(serde_json::Value::Object(map)) => {
+                    mapped.set(true);
+                    mapping(raw, map)
+                }
+                _ => JinjaValue::from(raw),
+            },
+            v => JinjaValue::from_serialize(&v),
+        }
+    }
+    fn function_value(k: &str, v: serde_json::Value, mapped: &Cell<bool>) -> JinjaValue {
+        match v {
+            serde_json::Value::Object(f) if k == "function" => map_value(f, |k, v| {
+                if k == "arguments" {
+                    arguments_value(v, mapped)
+                } else {
+                    JinjaValue::from_serialize(&v)
+                }
+            }),
+            // W7 R1: an `arguments` at the top level of a call (no `function` wrapper) — Qwen3-
+            // Coder and LFM2 fall back to `tool_call` itself — gets the same mapping.
+            v @ serde_json::Value::String(_) if k == "arguments" => arguments_value(v, mapped),
+            v => JinjaValue::from_serialize(&v),
+        }
+    }
+    fn message_value(k: &str, v: serde_json::Value, mapped: &Cell<bool>) -> JinjaValue {
+        match v {
+            serde_json::Value::Array(calls) if k == "tool_calls" => calls
+                .into_iter()
+                .map(|c| match c {
+                    serde_json::Value::Object(c) => {
+                        map_value(c, |k, v| function_value(k, v, mapped))
+                    }
+                    c => JinjaValue::from_serialize(&c),
+                })
+                .collect(),
+            v => JinjaValue::from_serialize(&v),
+        }
+    }
+    if shape == ArgumentsShape::String {
+        return (JinjaValue::from_serialize(messages), false);
+    }
+    let Ok(serde_json::Value::Array(list)) = serde_json::to_value(messages) else {
+        return (JinjaValue::from_serialize(messages), false);
+    };
+    let mapped = Cell::new(false);
+    let value = list
+        .into_iter()
+        .map(|m| match m {
+            serde_json::Value::Object(m)
+                if m.get("tool_calls").is_some_and(serde_json::Value::is_array) =>
+            {
+                map_value(m, |k, v| message_value(k, v, &mapped))
+            }
+            m => JinjaValue::from_serialize(&m),
+        })
+        .collect();
+    (value, mapped.get())
+}
+
+/// How [`template_messages`] hands history `tool_calls[].function.arguments` strings to the
+/// chat template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgumentsShape {
+    /// U3/R1/R6: a JSON-object (or empty) string becomes a [`ToolArguments`] mapping.
+    Mapping,
+    /// N1 retry: every `arguments` as the client sent it (the pre-U3 shape).
+    String,
 }
 
 // ---- Tool-call parsing ----------------------------------------------
@@ -590,31 +1225,46 @@ pub fn build_prompt_with_kwargs<M: Serialize>(
 /// Call [`extract_thinking`] first to remove `<think>` blocks; this function
 /// does not look inside them.
 ///
-/// Same as [`parse_tool_calls_with_tools`] with no tool schemas.
+/// Same as [`parse_tool_calls_with_tools`] with no tool schemas and the fixed id salt `0`
+/// (generated ids are then a pure function of the call — used by tests).
 #[must_use]
 pub fn parse_tool_calls(text: &str, family: ModelFamily) -> (Option<Vec<ToolCall>>, String) {
-    parse_tool_calls_with_tools(text, family, None)
+    parse_tool_calls_with_tools(text, family, None, 0)
 }
 
-/// [`parse_tool_calls`] with the request's `OpenAI` tool schemas (`tools`).
+/// [`parse_tool_calls`] with the request's `OpenAI` tool schemas (`tools`) and a per-request
+/// id salt (`id_salt`, see [`call_id_salt`]) mixed into every generated call id, so the same
+/// call in two requests gets different ids.
 ///
-/// Only the Qwen XML dialect (`ModelFamily::QwenCoder`) reads `tools`: its
-/// parameter values are bare text, so each one is typed from the called
-/// function's declared JSON-schema `type` (see `qwen_xml_value`). Every other
-/// family's output is identical to [`parse_tool_calls`].
+/// `tools` is read by the Qwen XML dialect (`ModelFamily::QwenCoder`: parameter values typed
+/// from the declared JSON-schema `type`, `<NAME>` tags for declared parameters, required
+/// parameters enforced — see `parse_qwen_coder_xml`) and by Mistral (`name{json}` calls are
+/// found only for declared tool names — see `parse_mistral`).
 #[must_use]
 pub fn parse_tool_calls_with_tools(
     text: &str,
     family: ModelFamily,
     tools: Option<&[serde_json::Value]>,
+    id_salt: u64,
 ) -> (Option<Vec<ToolCall>>, String) {
+    let salt = id_salt;
     match family {
-        ModelFamily::Default => parse_default(text),
-        ModelFamily::Lfm2 => parse_lfm2(text),
-        ModelFamily::Mistral => parse_mistral(text),
-        ModelFamily::QwenCoder => parse_qwen_coder_xml(text, tools),
-        ModelFamily::GptOss => parse_gpt_oss_tool_calls(text),
+        ModelFamily::Default => parse_default(text, salt),
+        ModelFamily::Lfm2 => parse_lfm2(text, salt),
+        ModelFamily::Mistral => parse_mistral(text, tools, salt),
+        ModelFamily::QwenCoder => parse_qwen_coder_xml(text, tools, salt),
+        ModelFamily::GptOss => parse_gpt_oss_tool_calls(text, salt),
     }
+}
+
+/// The per-request tool-call id salt for `request_id` (the response's `chatcmpl-…` id, unique
+/// per request: it carries the creation second and a process-wide sequence number).
+#[must_use]
+pub fn call_id_salt(request_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    request_id.hash(&mut hasher);
+    hasher.finish()
 }
 
 // ---- LFM2 (LiquidAI) ------------------------------------------------
@@ -640,7 +1290,7 @@ pub fn parse_tool_calls_with_tools(
 /// Trailing prose after the call is normal for this model and is preserved in
 /// `remaining`, so it lands in `content` beside `tool_calls` — a legal `OpenAI`
 /// shape.
-fn parse_lfm2(text: &str) -> (Option<Vec<ToolCall>>, String) {
+fn parse_lfm2(text: &str, salt: u64) -> (Option<Vec<ToolCall>>, String) {
     // Markers are normally absent (stripped by the detokenizer) but are
     // authoritative bounds when present.
     let cleaned = text
@@ -662,7 +1312,7 @@ fn parse_lfm2(text: &str) -> (Option<Vec<ToolCall>>, String) {
             continue;
         };
         let inner = &scan[i + 1..end];
-        if let Some(parsed) = parse_lfm2_call_list(inner, calls.len()) {
+        if let Some(parsed) = parse_lfm2_call_list(inner, calls.len(), salt) {
             calls.extend(parsed);
             spans.push((i, end + 1));
             i = end + 1;
@@ -674,11 +1324,11 @@ fn parse_lfm2(text: &str) -> (Option<Vec<ToolCall>>, String) {
     if calls.is_empty() {
         // The model card allows a JSON dialect when the system prompt asks for
         // one, so fall through to the shared fallbacks rather than giving up.
-        let (json_calls, rest) = parse_fenced_json_fallback(scan);
+        let (json_calls, rest) = parse_fenced_json_fallback(scan, salt);
         if json_calls.is_some() {
             return (json_calls, rest);
         }
-        return parse_pythonic_call_fallback(scan);
+        return parse_pythonic_call_fallback(scan, salt);
     }
     (Some(calls), remove_spans(scan, &spans))
 }
@@ -721,7 +1371,7 @@ fn match_bracket(s: &str, open: usize) -> Option<usize> {
 /// call — that all-or-nothing rule is what keeps ordinary prose containing
 /// brackets (markdown links, citations, `[Note(s)]`) from being mistaken for a
 /// tool call.
-fn parse_lfm2_call_list(inner: &str, id_offset: usize) -> Option<Vec<ToolCall>> {
+fn parse_lfm2_call_list(inner: &str, id_offset: usize, salt: u64) -> Option<Vec<ToolCall>> {
     let trimmed = inner.trim();
     if trimmed.is_empty() {
         return None;
@@ -768,7 +1418,7 @@ fn parse_lfm2_call_list(inner: &str, id_offset: usize) -> Option<Vec<ToolCall>> 
         let arguments = serde_json::to_string(&serde_json::Value::Object(args)).ok()?;
         let idx = id_offset + calls.len();
         calls.push(ToolCall {
-            id: gen_call_id(idx, name, &arguments),
+            id: gen_call_id(salt, idx, name, &arguments),
             kind: "function",
             function: FunctionCall {
                 name: name.to_owned(),
@@ -889,7 +1539,8 @@ fn parse_py_literal(raw: &str) -> Option<serde_json::Value> {
 }
 
 /// Python string-escape handling for the subset the model's own template can
-/// emit (`\\`, `\'`, `\"`, `\n`, `\r`, `\t`).
+/// emit (`\\`, `\'`, `\"`, `\n`, `\r`, `\t`), plus JSON's `\/` → `/`; any other
+/// escaped char is kept without its backslash.
 fn unescape_py(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -967,7 +1618,7 @@ fn pythonish_to_json(src: &str) -> Option<String> {
 }
 
 /// Qwen/Phi/Llama/Gemma: one or more `<tool_call>{json}</tool_call>` blocks.
-fn parse_default(text: &str) -> (Option<Vec<ToolCall>>, String) {
+fn parse_default(text: &str, salt: u64) -> (Option<Vec<ToolCall>>, String) {
     let Some(re) = tool_call_re() else {
         return (None, text.trim().to_owned());
     };
@@ -989,7 +1640,7 @@ fn parse_default(text: &str) -> (Option<Vec<ToolCall>>, String) {
                     .unwrap_or_else(|| serde_json::json!({}));
                 let arguments = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_owned());
                 calls.push(ToolCall {
-                    id: gen_call_id(idx, name, &arguments),
+                    id: gen_call_id(salt, idx, name, &arguments),
                     kind: "function",
                     function: FunctionCall {
                         name: name.to_owned(),
@@ -1011,11 +1662,11 @@ fn parse_default(text: &str) -> (Option<Vec<ToolCall>>, String) {
     }
 
     if calls.is_empty() {
-        let (json_calls, json_remaining) = parse_fenced_json_fallback(text);
+        let (json_calls, json_remaining) = parse_fenced_json_fallback(text, salt);
         if json_calls.is_some() {
             return (json_calls, json_remaining);
         }
-        return parse_pythonic_call_fallback(text);
+        return parse_pythonic_call_fallback(text, salt);
     }
     let remaining = re.replace_all(text, "").trim().to_owned();
     (Some(calls), remaining)
@@ -1034,7 +1685,7 @@ fn parse_default(text: &str) -> (Option<Vec<ToolCall>>, String) {
 /// `name` plus an object `arguments`/`parameters` key before it's accepted as
 /// a call, so ordinary JSON-in-prose (a common thing to see in real answers)
 /// doesn't get misread as a tool call.
-fn parse_fenced_json_fallback(text: &str) -> (Option<Vec<ToolCall>>, String) {
+fn parse_fenced_json_fallback(text: &str, salt: u64) -> (Option<Vec<ToolCall>>, String) {
     let trimmed = text.trim();
 
     if let Some(re) = fenced_block_re() {
@@ -1045,7 +1696,7 @@ fn parse_fenced_json_fallback(text: &str) -> (Option<Vec<ToolCall>>, String) {
             let Some(obj) = cap.get(1).and_then(|b| balanced_json_object(b.as_str())) else {
                 continue;
             };
-            let Some(call) = try_tool_call_from_json(obj, idx) else {
+            let Some(call) = try_tool_call_from_json(obj, idx, salt) else {
                 continue;
             };
             calls.push(call);
@@ -1058,7 +1709,7 @@ fn parse_fenced_json_fallback(text: &str) -> (Option<Vec<ToolCall>>, String) {
 
     // No fence, or none of the fenced bodies were call-shaped: maybe the
     // entire response IS the bare object.
-    if let Some(call) = try_tool_call_from_json(trimmed, 0) {
+    if let Some(call) = try_tool_call_from_json(trimmed, 0, salt) {
         return (Some(vec![call]), String::new());
     }
 
@@ -1103,7 +1754,7 @@ fn remove_spans(text: &str, spans: &[(usize, usize)]) -> String {
 /// `arguments`/`parameters`), build a `ToolCall`. Returns `None` for anything
 /// else — most non-matches here are ordinary JSON or prose, not malformed
 /// calls, so unlike the primary `<tool_call>` parser this doesn't log.
-fn try_tool_call_from_json(raw: &str, idx: usize) -> Option<ToolCall> {
+fn try_tool_call_from_json(raw: &str, idx: usize, salt: u64) -> Option<ToolCall> {
     let value: serde_json::Value = parse_json_lenient(raw).ok()?;
     let name = value.get("name")?.as_str()?;
     let args = value
@@ -1116,7 +1767,7 @@ fn try_tool_call_from_json(raw: &str, idx: usize) -> Option<ToolCall> {
     }
     let arguments = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_owned());
     Some(ToolCall {
-        id: gen_call_id(idx, name, &arguments),
+        id: gen_call_id(salt, idx, name, &arguments),
         kind: "function",
         function: FunctionCall {
             name: name.to_owned(),
@@ -1138,19 +1789,19 @@ fn try_tool_call_from_json(raw: &str, idx: usize) -> Option<ToolCall> {
 /// explanatory sentence is rejected by the identifier check in
 /// [`try_parse_pythonic_call`] — a name containing spaces or punctuation
 /// from surrounding prose fails the alphanumeric/underscore-only test).
-fn parse_pythonic_call_fallback(text: &str) -> (Option<Vec<ToolCall>>, String) {
+fn parse_pythonic_call_fallback(text: &str, salt: u64) -> (Option<Vec<ToolCall>>, String) {
     let trimmed = text.trim();
 
     if let Some(cap) = fenced_block_re().and_then(|re| re.captures(trimmed)) {
         let body = cap[1].trim();
-        if let Some(call) = try_parse_pythonic_call(body) {
+        if let Some(call) = try_parse_pythonic_call(body, salt) {
             let whole = cap.get(0).map_or((0, 0), |m| (m.start(), m.end()));
             let remaining = remove_spans(trimmed, &[whole]);
             return (Some(vec![call]), remaining);
         }
     }
 
-    if let Some(call) = try_parse_pythonic_call(trimmed) {
+    if let Some(call) = try_parse_pythonic_call(trimmed, salt) {
         return (Some(vec![call]), String::new());
     }
 
@@ -1167,7 +1818,7 @@ fn parse_pythonic_call_fallback(text: &str) -> (Option<Vec<ToolCall>>, String) {
 /// re-interpretation needed. A bare (unquoted) value is passed through
 /// as-is, letting [`parse_json_lenient`] accept plain JSON literals
 /// (`true`, `false`, `123`) same as a real JSON object would.
-fn try_parse_pythonic_call(text: &str) -> Option<ToolCall> {
+fn try_parse_pythonic_call(text: &str, salt: u64) -> Option<ToolCall> {
     use std::fmt::Write as _;
     let text = text.trim();
     let open_byte = text.find('(')?;
@@ -1264,7 +1915,7 @@ fn try_parse_pythonic_call(text: &str) -> Option<ToolCall> {
     let args_value: serde_json::Value = parse_json_lenient(&json).ok()?;
     let arguments = serde_json::to_string(&args_value).unwrap_or_else(|_| "{}".to_owned());
     Some(ToolCall {
-        id: gen_call_id(0, name, &arguments),
+        id: gen_call_id(salt, 0, name, &arguments),
         kind: "function",
         function: FunctionCall {
             name: name.to_owned(),
@@ -1277,7 +1928,7 @@ fn try_parse_pythonic_call(text: &str) -> Option<ToolCall> {
 ///
 /// The model emits `arguments` as a JSON **object** (not a string), and
 /// includes a native `id`. If the id is absent we fall back to `gen_call_id`.
-fn parse_mistral_v3(text: &str) -> Option<Vec<ToolCall>> {
+fn parse_mistral_v3(text: &str, salt: u64) -> Option<Vec<ToolCall>> {
     let marker = "[TOOL_CALLS]";
     let pos = text.find(marker)?;
     let after = text[pos + marker.len()..].trim();
@@ -1319,7 +1970,7 @@ fn parse_mistral_v3(text: &str) -> Option<Vec<ToolCall>> {
         let id = entry
             .get("id")
             .and_then(serde_json::Value::as_str)
-            .map_or_else(|| gen_call_id(idx, name, &arguments), str::to_owned);
+            .map_or_else(|| gen_call_id(salt, idx, name, &arguments), str::to_owned);
         calls.push(ToolCall {
             id,
             kind: "function",
@@ -1332,10 +1983,152 @@ fn parse_mistral_v3(text: &str) -> Option<Vec<ToolCall>> {
     if calls.is_empty() { None } else { Some(calls) }
 }
 
-/// Mistral: try v3 `[TOOL_CALLS]` format first, fall back to bare `name{json}`.
-fn parse_mistral(text: &str) -> (Option<Vec<ToolCall>>, String) {
-    if let Some(calls) = parse_mistral_v3(text) {
+/// Mistral's tool-call marker (special token id 9).
+const MISTRAL_TOOL_CALLS: &str = "[TOOL_CALLS]";
+/// Mistral tekken v11+ arguments marker (special; named `[ARGS]` in a tokenizer that names it).
+const MISTRAL_ARGS: &str = "[ARGS]";
+/// Mistral tekken v11+ call-id marker.
+const MISTRAL_CALL_ID: &str = "[CALL_ID]";
+
+/// r092-sp U1b: the native tekken v11+ form with the markers kept:
+/// `[TOOL_CALLS]name[ARGS]{json}` (optionally `[TOOL_CALLS]name[CALL_ID]id[ARGS]{json}`), one
+/// marker per call or several `name[ARGS]{json}` after one marker. A tokenizer that leaves
+/// `[ARGS]` unnamed (`<SPECIAL_32>`, stripped as a special token) gives `[TOOL_CALLS]name{json}`,
+/// also accepted. Text before the first marker (and after the last call) is the content.
+/// `None` when no call parses (the caller falls back to the marker-free rules).
+fn parse_mistral_markers(text: &str, salt: u64) -> Option<(Vec<ToolCall>, String)> {
+    let first = text.find(MISTRAL_TOOL_CALLS)?;
+    let mut content = text[..first].trim_end().to_owned();
+    let mut calls = Vec::new();
+    let mut pos = first;
+    loop {
+        let rest = &text[pos..];
+        let skip = if rest.starts_with(MISTRAL_TOOL_CALLS) {
+            MISTRAL_TOOL_CALLS.len()
+        } else {
+            0
+        };
+        let body_start = pos + skip;
+        let body = &text[body_start..];
+        let lead = body.len() - body.trim_start().len();
+        let name_start = body_start + lead;
+        let name_len = text[name_start..]
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
+            .unwrap_or(text.len() - name_start);
+        if name_len == 0 {
+            break;
+        }
+        let name = &text[name_start..name_start + name_len];
+        let mut cur = name_start + name_len;
+        let mut native_id = None;
+        if text[cur..].starts_with(MISTRAL_CALL_ID) {
+            cur += MISTRAL_CALL_ID.len();
+            // R11: the id runs to `[ARGS]`, or to the arguments' `{` when `[ARGS]` is absent.
+            let rest = &text[cur..];
+            let id_len = [rest.find(MISTRAL_ARGS), rest.find('{')]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(0);
+            native_id = Some(rest[..id_len].trim().to_owned()).filter(|s| !s.is_empty());
+            cur += id_len;
+        }
+        if text[cur..].starts_with(MISTRAL_ARGS) {
+            cur += MISTRAL_ARGS.len();
+        }
+        cur += text[cur..].len() - text[cur..].trim_start().len();
+        if !text[cur..].starts_with('{') {
+            break;
+        }
+        // R11: a malformed or truncated later call ends the list; the calls before it stand
+        // (its text becomes the tail content). A malformed first call is no marker call at all.
+        let value = json_object_end(text, cur).and_then(|end| {
+            parse_json_lenient::<serde_json::Value>(&text[cur..end])
+                .ok()
+                .filter(serde_json::Value::is_object)
+                .map(|v| (end, v))
+        });
+        let Some((end, value)) = value else {
+            if calls.is_empty() {
+                return None;
+            }
+            break;
+        };
+        let arguments = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
+        let idx = calls.len();
+        calls.push(ToolCall {
+            id: native_id.unwrap_or_else(|| gen_call_id(salt, idx, name, &arguments)),
+            kind: "function",
+            function: FunctionCall {
+                name: name.to_owned(),
+                arguments,
+            },
+        });
+        pos = end;
+        let after = text[pos..].trim_start();
+        if after.is_empty() {
+            break;
+        }
+        // Another call: a marker, or a bare `name[ARGS]{…}` / `name{…}` right after.
+        let next = &text[text.len() - after.len()..];
+        let looks_like_call = next.starts_with(MISTRAL_TOOL_CALLS)
+            || next
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
+                .is_some_and(|i| {
+                    i > 0 && (next[i..].starts_with(MISTRAL_ARGS) || next[i..].starts_with('{'))
+                });
+        if !looks_like_call {
+            break;
+        }
+        pos = text.len() - after.len();
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    let tail = text[pos..]
+        .replace(MISTRAL_TOOL_CALLS, "")
+        .replace(MISTRAL_ARGS, "");
+    let tail = tail.trim();
+    if !tail.is_empty() {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(tail);
+    }
+    Some((calls, content))
+}
+
+/// Mistral: try v3 `[TOOL_CALLS] [...]` first; then bare `name{json}` calls.
+///
+/// The `OpenVINO` detokenizer drops Mistral's special tokens (`[TOOL_CALLS]`, id 9, and the
+/// tekken v11+ `[ARGS]` slot, id 32), so a native call reaches us as bare `name{json}`, often
+/// after prose (`…an AA battery.replenish{"item_id": "i11"}`) and possibly several in a row.
+/// With declared tools ([`parse_mistral_declared`]) every `name{json}` whose `name` is a
+/// declared tool name is a call, anywhere in the reply; the rest is content. Without tool
+/// schemas only a reply that is exactly one `name{json}` is a call (the pre-0.9.2 rule).
+fn parse_mistral(
+    text: &str,
+    tools: Option<&[serde_json::Value]>,
+    salt: u64,
+) -> (Option<Vec<ToolCall>>, String) {
+    if let Some(calls) = parse_mistral_v3(text, salt) {
         return (Some(calls), String::new());
+    }
+    // r092-sp U1b: with keep-specials decode the real markers arrive.
+    if text.contains(MISTRAL_TOOL_CALLS) {
+        if let Some((calls, rest)) = parse_mistral_markers(text, salt) {
+            return (Some(calls), rest);
+        }
+        // Marker text that is not a well-formed call: the old rules on the text without it.
+        let plain = text
+            .replace(MISTRAL_TOOL_CALLS, "")
+            .replace(MISTRAL_ARGS, "")
+            .replace(MISTRAL_CALL_ID, "");
+        return parse_mistral(&plain, tools, salt);
+    }
+    let names = declared_tool_names(tools);
+    if !names.is_empty() {
+        return parse_mistral_declared(text, &names, salt);
     }
 
     let trimmed = text.trim();
@@ -1352,7 +2145,7 @@ fn parse_mistral(text: &str) -> (Option<Vec<ToolCall>>, String) {
         Ok(value) => {
             let arguments = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
             let call = ToolCall {
-                id: gen_call_id(0, name, &arguments),
+                id: gen_call_id(salt, 0, name, &arguments),
                 kind: "function",
                 function: FunctionCall {
                     name: name.to_owned(),
@@ -1368,6 +2161,125 @@ fn parse_mistral(text: &str) -> (Option<Vec<ToolCall>>, String) {
     }
 }
 
+/// The function names declared in `tools` (`{"type":"function","function":{"name"}}` or a bare
+/// `{"name"}`), in request order, without empty names.
+fn declared_tool_names(tools: Option<&[serde_json::Value]>) -> Vec<&str> {
+    tools
+        .unwrap_or_default()
+        .iter()
+        .map(|t| t.get("function").unwrap_or(t))
+        .filter_map(|f| f.get("name").and_then(serde_json::Value::as_str))
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// End (exclusive byte offset) of the JSON object that opens at `text[open]` (`{`): a
+/// brace-depth walk that skips braces inside string literals (with `\` escapes). `None` when
+/// the object never closes.
+fn json_object_end(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Mistral `name{json}` calls for the declared tool `names`, anywhere in `text` (U1a, 0.9.2).
+///
+/// At each `{`, the longest declared name that ends right there **and starts on a word
+/// boundary** (text start, or a preceding char outside `[A-Za-z0-9_]`) starts a candidate, so
+/// an undeclared `mark_finish{…}` is never the declared `finish` (a name glued to a preceding
+/// word by the stripped `[TOOL_CALLS]` therefore stays text — the safe direction). The
+/// balanced JSON object that follows must parse as an object (lenient escapes). Scanning resumes after an accepted call, so a name inside one call's
+/// arguments is never a call. Text outside the calls is returned trimmed as the remainder.
+fn parse_mistral_declared(
+    text: &str,
+    names: &[&str],
+    salt: u64,
+) -> (Option<Vec<ToolCall>>, String) {
+    let mut calls = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find('{') {
+        let open = search + rel;
+        search = open + 1;
+        let Some(name) = names
+            .iter()
+            .filter(|n| {
+                open >= cursor + n.len()
+                    && text[cursor..open].ends_with(**n)
+                    && text[..open - n.len()]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            })
+            .max_by_key(|n| n.len())
+        else {
+            continue;
+        };
+        let Some(end) = json_object_end(text, open) else {
+            tracing::warn!(
+                name = %name,
+                raw = %truncate(&text[open..], 100),
+                "Mistral call-shaped text for a declared tool has an unclosed JSON object; kept as text"
+            );
+            continue;
+        };
+        let raw = &text[open..end];
+        match parse_json_lenient::<serde_json::Value>(raw) {
+            Ok(value @ serde_json::Value::Object(_)) => {
+                let arguments = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
+                calls.push(ToolCall {
+                    id: gen_call_id(salt, calls.len(), name, &arguments),
+                    kind: "function",
+                    function: FunctionCall {
+                        name: (*name).to_owned(),
+                        arguments,
+                    },
+                });
+                spans.push((open - name.len(), end));
+                cursor = end;
+                search = end;
+            }
+            Ok(_) | Err(_) => {
+                tracing::warn!(
+                    name = %name,
+                    raw = %truncate(raw, 100),
+                    "Mistral call-shaped text for a declared tool is not a JSON object; kept as text"
+                );
+            }
+        }
+    }
+    if calls.is_empty() {
+        return (None, text.trim().to_owned());
+    }
+    (Some(calls), remove_spans(text, &spans))
+}
+
 /// Qwen3-Coder XML dialect: `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
 ///
 /// Arguments are extracted as key/value pairs. Each (trimmed) value is bare
@@ -1378,6 +2290,7 @@ fn parse_mistral(text: &str) -> (Option<Vec<ToolCall>>, String) {
 fn parse_qwen_coder_xml(
     text: &str,
     tools: Option<&[serde_json::Value]>,
+    salt: u64,
 ) -> (Option<Vec<ToolCall>>, String) {
     let (Some(outer_re), Some(fn_re), Some(param_re)) =
         (tool_call_re(), qwen_coder_fn_re(), qwen_coder_param_re())
@@ -1386,6 +2299,7 @@ fn parse_qwen_coder_xml(
     };
 
     let mut calls = Vec::new();
+    let mut incomplete = false;
     for (idx, cap) in outer_re.captures_iter(text).enumerate() {
         let block = &cap[1];
         let Some(fn_cap) = fn_re.captures(block) else {
@@ -1407,10 +2321,37 @@ fn parse_qwen_coder_xml(
                 .and_then(declared_types);
             args.insert(key, qwen_xml_value(raw_val, declared.as_deref()));
         }
+        // W4 (a): a declared parameter written as `<NAME>value</NAME>` (qwen3.5 with many tools
+        // and thinking off drifts to this form). Searched outside the `<parameter=…>` blocks.
+        if let Some(props) = properties {
+            let rest = param_re.replace_all(block, "");
+            let names: Vec<&str> = props.keys().map(String::as_str).collect();
+            for (key, raw_val) in top_level_tags(&rest, &names) {
+                if args.contains_key(key) {
+                    continue;
+                }
+                let declared = props.get(key).and_then(declared_types);
+                args.insert(key.to_owned(), qwen_xml_value(raw_val, declared.as_deref()));
+            }
+        }
+        // W4 (b): never a call that silently lacks a required parameter.
+        let missing: Vec<&str> = tool_required(tools, name)
+            .into_iter()
+            .filter(|r| !args.contains_key(*r))
+            .collect();
+        if !missing.is_empty() {
+            tracing::warn!(
+                tool = %name,
+                missing = %missing.join(", "),
+                "QwenCoder: tool call lacks required parameters; returning the text, no tool call"
+            );
+            incomplete = true;
+            continue;
+        }
         let arguments = serde_json::to_string(&serde_json::Value::Object(args))
             .unwrap_or_else(|_| "{}".to_owned());
         calls.push(ToolCall {
-            id: gen_call_id(idx, name, &arguments),
+            id: gen_call_id(salt, idx, name, &arguments),
             kind: "function",
             function: FunctionCall {
                 name: name.to_owned(),
@@ -1419,11 +2360,65 @@ fn parse_qwen_coder_xml(
         });
     }
 
-    if calls.is_empty() {
+    // One incomplete call turns the whole reply into text: the client sees everything the
+    // model wrote instead of a partial set of calls (W4 b).
+    if calls.is_empty() || incomplete {
         return (None, text.trim().to_owned());
     }
     let remaining = outer_re.replace_all(text, "").trim().to_owned();
     (Some(calls), remaining)
+}
+
+/// The top-level `<NAME>value</NAME>` elements of a Qwen XML function block, for the declared
+/// parameter `names`, in order (W4 a). Scanned left to right and each matched element consumed
+/// whole, so a declared tag nested inside another one's value (`<content>…<title>T</title>…
+/// </content>`) is that value's text, not a parameter. An element whose closing tag is missing
+/// takes the rest of the block up to `</function>` (trimmed) — only when no other declared tag
+/// opens in that rest (the R19 shape: `<prompt>A small red lighthouse ...\n</function>`).
+/// The first element of a name wins; later ones are returned too (the caller keeps the first).
+fn top_level_tags<'b, 'n>(block: &'b str, names: &[&'n str]) -> Vec<(&'n str, &'b str)> {
+    let next_open = |from: usize| -> Option<(usize, &'n str)> {
+        names
+            .iter()
+            .filter_map(|n| {
+                block[from..]
+                    .find(&format!("<{n}>"))
+                    .map(|i| (from + i, *n))
+            })
+            .min_by_key(|&(i, n)| (i, std::cmp::Reverse(n.len())))
+    };
+    let fn_end = block.find("</function>").unwrap_or(block.len());
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some((at, name)) = next_open(pos) {
+        let start = at + name.len() + 2;
+        if let Some(len) = block[start..].find(&format!("</{name}>")) {
+            out.push((name, block[start..start + len].trim()));
+            pos = start + len + name.len() + 3;
+        } else {
+            let end = fn_end.max(start);
+            if next_open(start).is_none_or(|(i, _)| i >= end) {
+                out.push((name, block[start..end].trim()));
+                pos = end;
+            } else {
+                pos = start;
+            }
+        }
+    }
+    out
+}
+
+/// The `parameters.required` names of the tool called `name` in `tools` (empty when the tool
+/// or the list is absent).
+fn tool_required<'a>(tools: Option<&'a [serde_json::Value]>, name: &str) -> Vec<&'a str> {
+    tools
+        .unwrap_or_default()
+        .iter()
+        .map(|t| t.get("function").unwrap_or(t))
+        .find(|f| f.get("name").and_then(serde_json::Value::as_str) == Some(name))
+        .and_then(|f| f.get("parameters")?.get("required")?.as_array())
+        .map(|r| r.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default()
 }
 
 /// The `parameters.properties` object of the first tool in `tools` whose
@@ -1445,9 +2440,10 @@ fn tool_properties<'a>(
 /// The JSON-schema type names one parameter declares: `type` as a string or an
 /// array of strings; with no `type`, an `enum` whose members are all strings
 /// counts as `string`; else the union of the same for its `anyOf` / `oneOf`
-/// members. `OpenAPI`'s `"nullable": true` adds `null`. `None` (no schema) when
-/// nothing declares a type, or when any union member declares none (a `$ref`,
-/// a mixed `enum`, …) — then the value is typed as if no schema existed.
+/// members. `OpenAPI`'s `"nullable": true`, on the property or on one of those
+/// members, adds `null`. `None` (no schema) when nothing declares a type, or when
+/// any union member declares none (a `$ref`, a mixed `enum`, …) — then the value
+/// is typed as if no schema existed.
 fn declared_types(prop: &serde_json::Value) -> Option<Vec<&str>> {
     fn type_names<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) -> bool {
         match v.get("type") {
@@ -1464,6 +2460,8 @@ fn declared_types(prop: &serde_json::Value) -> Option<Vec<&str>> {
         }
         true
     }
+    let nullable =
+        |v: &serde_json::Value| v.get("nullable") == Some(&serde_json::Value::Bool(true));
     let mut out = Vec::new();
     if !type_names(prop, &mut out) {
         let members = prop
@@ -1474,9 +2472,13 @@ fn declared_types(prop: &serde_json::Value) -> Option<Vec<&str>> {
             if !type_names(m, &mut out) {
                 return None;
             }
+            // QXL N2: a member's own `"nullable": true` counts too.
+            if nullable(m) {
+                out.push("null");
+            }
         }
     }
-    if prop.get("nullable") == Some(&serde_json::Value::Bool(true)) {
+    if nullable(prop) {
         out.push("null");
     }
     (!out.is_empty()).then_some(out)
@@ -1484,7 +2486,7 @@ fn declared_types(prop: &serde_json::Value) -> Option<Vec<&str>> {
 
 /// `true` when every quoted string body in the Python-ish container `src` uses
 /// only the backslash escapes `unescape_py` decodes faithfully (`\\`, `\'`,
-/// `\"`, `\n`, `\r`, `\t`). Any other escape (`\b`, a `\u` + hex escape, …) would be
+/// `\"`, `\n`, `\r`, `\t`, and JSON's `\/` → `/`, QXL N1). Any other escape (`\b`, a `\u` + hex escape, …) would be
 /// silently mangled by [`pythonish_to_json`] (the backslash dropped), so the
 /// Qwen XML path then keeps the raw text instead (QXL R2). LFM2 does not use
 /// this check.
@@ -1501,7 +2503,7 @@ fn qwen_container_escapes_ok(src: &str) -> bool {
         while j < bytes.len() && bytes[j] != quote {
             if bytes[j] == b'\\' {
                 match bytes.get(j + 1) {
-                    Some(b'\\' | b'\'' | b'"' | b'n' | b'r' | b't') => j += 1,
+                    Some(b'\\' | b'\'' | b'"' | b'/' | b'n' | b'r' | b't') => j += 1,
                     _ => return false,
                 }
             }
@@ -1628,7 +2630,7 @@ fn gpt_oss_tool_call_re() -> Option<&'static Regex> {
 /// Meant to run on already-`HarmonyFilter`-processed text (the `commentary`
 /// channel content that ends up in `reasoning_content`, not `content` — see
 /// `extract_reasoning_gpt_oss`), not raw engine output.
-fn parse_gpt_oss_tool_calls(text: &str) -> (Option<Vec<ToolCall>>, String) {
+fn parse_gpt_oss_tool_calls(text: &str, salt: u64) -> (Option<Vec<ToolCall>>, String) {
     let Some(re) = gpt_oss_tool_call_re() else {
         return (None, text.trim().to_owned());
     };
@@ -1649,7 +2651,7 @@ fn parse_gpt_oss_tool_calls(text: &str) -> (Option<Vec<ToolCall>>, String) {
             Ok(value) => {
                 let arguments = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
                 calls.push(ToolCall {
-                    id: gen_call_id(idx, name, &arguments),
+                    id: gen_call_id(salt, idx, name, &arguments),
                     kind: "function",
                     function: FunctionCall {
                         name: name.to_owned(),
@@ -1682,8 +2684,10 @@ fn parse_gpt_oss_tool_calls(text: &str) -> (Option<Vec<ToolCall>>, String) {
 /// Returns `(thinking, answer)`. A closed block yields its inner text as
 /// `thinking` and the block removed from `answer`. An *unclosed* `<think>`
 /// (the model hit `max_tokens` mid-thought) returns the partial thinking and
-/// the text *before* the tag as the answer — with a placeholder if that is
-/// empty. No `<think>` at all → `(None, trimmed_text)`.
+/// the text *before* the tag as the answer — `""` when there is none. Nothing
+/// is fabricated: `finish_reason` (`length` or `stop`) tells the client why the
+/// answer is empty, and the streaming `ScanState` emits the same content, so
+/// both stream modes agree. No `<think>` at all → `(None, trimmed_text)`.
 ///
 /// A *dangling close* — a `</think>` with no matching opening `<think>` — is
 /// the Qwen3 thinking-mode shape: the chat template prefills the opening
@@ -1692,6 +2696,20 @@ fn parse_gpt_oss_tool_calls(text: &str) -> (Option<Vec<ToolCall>>, String) {
 /// reasoning; the remainder is the answer.
 #[must_use]
 pub fn extract_thinking(text: &str, starts_in_thinking: bool) -> (Option<String>, String) {
+    let (thinking, answer) = extract_thinking_untrimmed(text, starts_in_thinking);
+    (
+        thinking.map(|t| t.trim().to_owned()),
+        answer.trim().to_owned(),
+    )
+}
+
+/// [`extract_thinking`] without its final whitespace trim of either part (r092-rcB R1: a client
+/// stop is cut on the untrimmed split, as the stream sees it, and the trim applied after).
+#[must_use]
+pub fn extract_thinking_untrimmed(
+    text: &str,
+    starts_in_thinking: bool,
+) -> (Option<String>, String) {
     // Shape (d): the prompt prefilled an open `<think>` and the
     // model never emitted the closing tag (token budget cut it mid-thought).
     // Without this branch the text has no tags at all and would fall through
@@ -1704,17 +2722,14 @@ pub fn extract_thinking(text: &str, starts_in_thinking: bool) -> (Option<String>
             chars = text.len(),
             "prefilled <think> never closed — model likely hit max_tokens mid-thought"
         );
-        return (
-            Some(text.trim().to_owned()),
-            "*(thinking was cut off by max_tokens limit)*".to_owned(),
-        );
+        return (Some(text.to_owned()), String::new());
     }
 
     if let Some(re) = think_closed_re()
         && let Some(cap) = re.captures(text)
     {
-        let thinking = cap[1].trim().to_owned();
-        let answer = re.replace_all(text, "").trim().to_owned();
+        let thinking = cap[1].to_owned();
+        let answer = re.replace_all(text, "").into_owned();
         return (Some(thinking), answer);
     }
 
@@ -1723,8 +2738,8 @@ pub fn extract_thinking(text: &str, starts_in_thinking: bool) -> (Option<String>
     // text before it as reasoning. Checked BEFORE the unclosed-`<think>` branch,
     // which requires an opening tag and so cannot match this shape anyway.
     if let Some(idx) = text.find(CLOSE_TAG) {
-        let thinking = text[..idx].trim().to_owned();
-        let answer = text[idx + CLOSE_TAG.len()..].trim().to_owned();
+        let thinking = text[..idx].to_owned();
+        let answer = text[idx + CLOSE_TAG.len()..].to_owned();
         return (Some(thinking), answer);
     }
 
@@ -1732,13 +2747,8 @@ pub fn extract_thinking(text: &str, starts_in_thinking: bool) -> (Option<String>
         && let Some(cap) = re.captures(text)
     {
         let start = cap.get(0).map_or(0, |m| m.start());
-        let thinking = cap[1].trim().to_owned();
-        let prefix = text[..start].trim();
-        let answer = if prefix.is_empty() {
-            "*(thinking was cut off by max_tokens limit)*".to_owned()
-        } else {
-            prefix.to_owned()
-        };
+        let thinking = cap[1].to_owned();
+        let answer = text[..start].to_owned();
         tracing::warn!(
             chars = thinking.len(),
             "unclosed <think> block — model likely hit max_tokens mid-thought"
@@ -1746,7 +2756,7 @@ pub fn extract_thinking(text: &str, starts_in_thinking: bool) -> (Option<String>
         return (Some(thinking), answer);
     }
 
-    (None, text.trim().to_owned())
+    (None, text.to_owned())
 }
 
 /// Does this chat template **prefill an open `<think>`** into the assistant
@@ -2165,6 +3175,21 @@ impl HarmonyFilter {
 /// drift apart.
 #[must_use]
 pub fn extract_reasoning_gpt_oss(text: &str) -> (Option<String>, String) {
+    let (reasoning, answer) = extract_reasoning_gpt_oss_untrimmed(text);
+    (
+        reasoning
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty()),
+        answer.trim().to_owned(),
+    )
+}
+
+/// [`extract_reasoning_gpt_oss`] without the final trim (r092-rcB R1): the reasoning is `None`
+/// exactly when the split routed no reasoning text at all, otherwise as split — a blank
+/// (whitespace-only) reasoning is kept, so a client stop string the stream saw in it is seen by
+/// the buffered cut too (r092-rp N10); the caller's trim turns a blank reasoning into `None`.
+#[must_use]
+pub fn extract_reasoning_gpt_oss_untrimmed(text: &str) -> (Option<String>, String) {
     let mut filter = HarmonyFilter::new();
     let mut reasoning = String::new();
     let mut answer = String::new();
@@ -2174,12 +3199,8 @@ pub fn extract_reasoning_gpt_oss(text: &str) -> (Option<String>, String) {
             ThinkPiece::Content(s) => answer.push_str(&s),
         }
     }
-    let reasoning = if reasoning.trim().is_empty() {
-        None
-    } else {
-        Some(reasoning.trim().to_owned())
-    };
-    (reasoning, answer.trim().to_owned())
+    let reasoning = (!reasoning.is_empty()).then_some(reasoning);
+    (reasoning, answer)
 }
 
 // ---- Reasoning spans (0.9.1 V1-usage) --------------------------------
@@ -2311,11 +3332,25 @@ pub(crate) fn harmony_lead_still_open(text: &str) -> bool {
 
 /// The `(reasoning, answer)` split of an output the thinking budget stopped (0.9.1): the
 /// reasoning spans of `split` (markers removed, trimmed) and whatever answer text lies outside
-/// them — normally none. Unlike [`extract_thinking`], an unclosed block never yields the
-/// "thinking was cut off" placeholder: the stop was the server's, and the response says so with
+/// them — normally none. Like [`extract_thinking`] (since r092-rcA), an unclosed block yields
+/// no placeholder text: the stop was the server's, and the response says so with
 /// `finish_reason: "length"`.
 #[must_use]
 pub fn extract_thinking_at_budget(text: &str, split: ReasoningSplit) -> (Option<String>, String) {
+    let (reasoning, answer) = extract_thinking_at_budget_untrimmed(text, split);
+    (
+        reasoning.map(|r| r.trim().to_owned()),
+        answer.trim().to_owned(),
+    )
+}
+
+/// [`extract_thinking_at_budget`] without the final trim (r092-rcB R1): the reasoning is `None`
+/// exactly when it is blank.
+#[must_use]
+pub fn extract_thinking_at_budget_untrimmed(
+    text: &str,
+    split: ReasoningSplit,
+) -> (Option<String>, String) {
     let spans = split.reasoning_spans(text);
     let mut reasoning = String::new();
     let mut answer = String::new();
@@ -2332,12 +3367,12 @@ pub fn extract_thinking_at_budget(text: &str, split: ReasoningSplit) -> (Option<
         let (r, a) = extract_reasoning_gpt_oss(&reasoning);
         let reasoning = r.unwrap_or_default();
         let answer = format!("{a}{answer}");
-        let reasoning = (!reasoning.trim().is_empty()).then(|| reasoning.trim().to_owned());
-        return (reasoning, answer.trim().to_owned());
+        let reasoning = (!reasoning.trim().is_empty()).then_some(reasoning);
+        return (reasoning, answer);
     }
     let reasoning = reasoning.replace(OPEN_TAG, "").replace(CLOSE_TAG, "");
-    let reasoning = (!reasoning.trim().is_empty()).then(|| reasoning.trim().to_owned());
-    (reasoning, answer.trim().to_owned())
+    let reasoning = (!reasoning.trim().is_empty()).then_some(reasoning);
+    (reasoning, answer)
 }
 
 // ============================================================
@@ -2706,6 +3741,277 @@ mod tests {
         assert_eq!(remaining, text);
     }
 
+    // ---- parse_tool_calls: Mistral name{json} for declared tools (U1a, 0.9.2) ----
+
+    /// The nine tools of the Wigilia demo run (mistral-small-3.2-24b-int4-ov, 2026-11-27).
+    fn wigilia_tools() -> Vec<serde_json::Value> {
+        [
+            "hang_on_tree",
+            "replenish_robot_baby_energy",
+            "serve_on_table",
+            "take_from_table",
+            "take_from_tree",
+            "extinguish",
+            "talk_to_visitor",
+            "ask_human",
+            "finish",
+        ]
+        .iter()
+        .map(|n| serde_json::json!({"type": "function", "function": {"name": n}}))
+        .collect()
+    }
+
+    fn mistral(text: &str) -> (Option<Vec<ToolCall>>, String) {
+        parse_tool_calls_with_tools(text, ModelFamily::Mistral, Some(&wigilia_tools()), 0)
+    }
+
+    #[test]
+    fn mistral_wigilia_turn14_prose_then_call() {
+        // Real reply content of turn 14 (served as plain content by 0.9.1).
+        let text = "To keep the robot baby alive, I need to replenish its energy. I will give it an AA \
+                    battery.replenish_robot_baby_energy{\"reason\": \"Keep the robot baby alive.\", \"item_id\": \"i11\"}";
+        let (calls, remaining) = mistral(text);
+        let calls = calls.expect("the declared call after the prose");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "replenish_robot_baby_energy");
+        assert_eq!(
+            calls[0].function.arguments,
+            r#"{"reason":"Keep the robot baby alive.","item_id":"i11"}"#
+        );
+        assert_eq!(
+            remaining,
+            "To keep the robot baby alive, I need to replenish its energy. I will give it an AA battery."
+        );
+    }
+
+    #[test]
+    fn mistral_wigilia_turn5_bare_call() {
+        // Turn 5's raw text is not in the run log (0.9.1 parsed it); reconstructed from the
+        // returned call: name + arguments with the model's spaced separators.
+        let text = r#"replenish_robot_baby_energy{"reason": "Energy drops below critical threshold.", "item_id": "i6"}"#;
+        let (calls, remaining) = mistral(text);
+        let calls = calls.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].function.arguments,
+            r#"{"reason":"Energy drops below critical threshold.","item_id":"i6"}"#
+        );
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn mistral_several_calls_glued_or_separated() {
+        let (calls, remaining) =
+            mistral(r#"hang_on_tree{"item_id": "i1"}hang_on_tree{"item_id": "i2"}"#);
+        let calls = calls.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].function.arguments, r#"{"item_id":"i2"}"#);
+        assert_ne!(calls[0].id, calls[1].id);
+        assert!(remaining.is_empty());
+
+        let (calls, remaining) = mistral(
+            "First the star.\nhang_on_tree{\"item_id\": \"i1\"}\n\n serve_on_table{\"item_id\": \"d3\"} done",
+        );
+        let names: Vec<_> = calls
+            .unwrap()
+            .into_iter()
+            .map(|c| c.function.name)
+            .collect();
+        assert_eq!(names, ["hang_on_tree", "serve_on_table"]);
+        assert_eq!(remaining, "First the star.\n\n\n  done");
+    }
+
+    #[test]
+    fn mistral_undeclared_name_stays_content() {
+        let text = r#"I would call feed_baby{"item_id": "i6"} but it does not exist."#;
+        let (calls, remaining) = mistral(text);
+        assert!(calls.is_none());
+        assert_eq!(remaining, text);
+        // Without schemas the old whole-reply rule still applies to any name.
+        let (calls, _) = parse_tool_calls(r#"feed_baby{"item_id": "i6"}"#, ModelFamily::Mistral);
+        assert!(calls.is_some());
+    }
+
+    /// R2: the name must start on a word boundary — an undeclared name ending in a declared one
+    /// stays text, and so does a declared name glued to a preceding word.
+    #[test]
+    fn mistral_declared_name_needs_a_word_boundary() {
+        let tools: Vec<serde_json::Value> = ["finish", "search"]
+            .iter()
+            .map(|n| serde_json::json!({"type": "function", "function": {"name": n}}))
+            .collect();
+        let parse = |t: &str| parse_tool_calls_with_tools(t, ModelFamily::Mistral, Some(&tools), 0);
+        for text in [
+            r#"mark_finish{"x": 1}"#,
+            r#"web_search{"q": "a"}"#,
+            r#"research{"q": "a"}"#,
+            r#"Now batteryfinish{"x": 1}"#,
+        ] {
+            let (calls, remaining) = parse(text);
+            assert!(calls.is_none(), "{text}");
+            assert_eq!(remaining, text);
+        }
+        for (text, rest) in [
+            (r#"Done.finish{"x": 1}"#, "Done."),
+            ("Done\nfinish{\"x\": 1}", "Done"),
+            (r#"finish{"x": 1}"#, ""),
+            (r#"(search{"q": "a"})"#, "()"),
+        ] {
+            let (calls, remaining) = parse(text);
+            assert_eq!(calls.map(|c| c.len()), Some(1), "{text}");
+            assert_eq!(remaining, rest, "{text}");
+        }
+    }
+
+    /// R3: with two declared names ending at the same brace, the longest one is the call.
+    /// `tree` / `energy` are rejected by the boundary already; `weather` vs `get-weather`
+    /// (both on a boundary, `-` is not an identifier char) needs the longest-name rule — the
+    /// first-listed `weather` would be wrong.
+    #[test]
+    fn mistral_longest_declared_name_wins() {
+        let tools: Vec<serde_json::Value> = [
+            "tree",
+            "take_from_tree",
+            "energy",
+            "replenish_robot_baby_energy",
+            "weather",
+            "get-weather",
+        ]
+        .iter()
+        .map(|n| serde_json::json!({"type": "function", "function": {"name": n}}))
+        .collect();
+        let name = |t: &str| {
+            parse_tool_calls_with_tools(t, ModelFamily::Mistral, Some(&tools), 0)
+                .0
+                .unwrap()[0]
+                .function
+                .name
+                .clone()
+        };
+        assert_eq!(name(r#"take_from_tree{"spot": 3}"#), "take_from_tree");
+        assert_eq!(
+            name(r#"ok.replenish_robot_baby_energy{"item_id": "i6"}"#),
+            "replenish_robot_baby_energy"
+        );
+        assert_eq!(name(r#"get-weather{"city": "Hanoi"}"#), "get-weather");
+        assert_eq!(name(r#"weather{"city": "Hanoi"}"#), "weather");
+    }
+
+    #[test]
+    fn mistral_braces_and_names_inside_strings_do_not_split_calls() {
+        let text = r#"talk_to_visitor{"text": "Use finish{\"x\": 1} } later"}finish{}"#;
+        let (calls, remaining) = mistral(text);
+        let calls = calls.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "talk_to_visitor");
+        assert_eq!(
+            calls[0].function.arguments,
+            r#"{"text":"Use finish{\"x\": 1} } later"}"#
+        );
+        assert_eq!(calls[1].function.name, "finish");
+        assert_eq!(calls[1].function.arguments, "{}");
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn mistral_declared_name_with_broken_json_stays_content() {
+        let text = r#"finish{"reason": } and more"#;
+        let (calls, remaining) = mistral(text);
+        assert!(calls.is_none());
+        assert_eq!(remaining, text);
+        let (calls, _) = mistral(r#"finish{"reason": "x""#);
+        assert!(calls.is_none(), "unclosed object");
+    }
+
+    // ---- r092-sp U1b: Mistral tekken v11+ markers kept ([TOOL_CALLS]name[ARGS]{json}) ----
+
+    #[test]
+    fn mistral_markers_wigilia_turn14_shape() {
+        // Turn 14 with keep-specials decode: prose, then the native call.
+        let text = "To keep the robot baby alive, I will give it an AA battery.\
+                    [TOOL_CALLS]replenish_robot_baby_energy[ARGS]{\"reason\": \"low\", \"item_id\": \"i11\"}";
+        // No declared tools needed: the marker itself makes it a call.
+        let (calls, remaining) = parse_tool_calls(text, ModelFamily::Mistral);
+        let calls = calls.expect("one call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "replenish_robot_baby_energy");
+        assert_eq!(
+            calls[0].function.arguments,
+            r#"{"reason":"low","item_id":"i11"}"#
+        );
+        assert_eq!(
+            remaining,
+            "To keep the robot baby alive, I will give it an AA battery."
+        );
+    }
+
+    #[test]
+    fn mistral_markers_several_calls_ids_and_unnamed_args_slot() {
+        // One marker per call, a native call id on the second.
+        let text = "[TOOL_CALLS]feed[ARGS]{\"x\": 1}[TOOL_CALLS]play[CALL_ID]abc123def[ARGS]{}";
+        let (calls, remaining) = parse_tool_calls(text, ModelFamily::Mistral);
+        let calls = calls.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "feed");
+        assert_eq!(calls[1].function.name, "play");
+        assert_eq!(calls[1].id, "abc123def");
+        assert!(remaining.is_empty());
+        // Several calls after one marker.
+        let (calls, _) = parse_tool_calls(
+            "[TOOL_CALLS]feed[ARGS]{\"x\": 1}play[ARGS]{\"y\": 2}",
+            ModelFamily::Mistral,
+        );
+        assert_eq!(calls.unwrap().len(), 2);
+        // `[ARGS]` unnamed in the tokenizer (`<SPECIAL_32>`, stripped): `[TOOL_CALLS]name{json}`.
+        let (calls, remaining) =
+            parse_tool_calls("Sure.[TOOL_CALLS]feed{\"x\": 1}", ModelFamily::Mistral);
+        assert_eq!(calls.unwrap()[0].function.arguments, r#"{"x":1}"#);
+        assert_eq!(remaining, "Sure.");
+    }
+
+    /// r092-sp R11: `[CALL_ID]id{json}` without `[ARGS]` keeps the name and the id apart; a
+    /// truncated or malformed later call keeps the calls parsed before it.
+    #[test]
+    fn mistral_markers_call_id_without_args_and_truncated_later_call() {
+        let (calls, _) = parse_tool_calls(
+            "[TOOL_CALLS]feed[CALL_ID]abc123def{\"x\": 1}",
+            ModelFamily::Mistral,
+        );
+        let calls = calls.unwrap();
+        assert_eq!(calls[0].function.name, "feed");
+        assert_eq!(calls[0].id, "abc123def");
+        assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
+        for tail in [
+            "[TOOL_CALLS]play[ARGS]{\"y\": ",
+            "[TOOL_CALLS]play[ARGS]{\"y\": }",
+        ] {
+            let text = format!("[TOOL_CALLS]feed[ARGS]{{\"x\": 1}}{tail}");
+            let (calls, remaining) = parse_tool_calls(&text, ModelFamily::Mistral);
+            let calls = calls.unwrap_or_default();
+            assert_eq!(calls.len(), 1, "{text}");
+            assert_eq!(calls[0].function.name, "feed");
+            assert!(!remaining.contains("[TOOL_CALLS]") && !remaining.contains("[ARGS]"));
+        }
+    }
+
+    #[test]
+    fn mistral_markers_malformed_fall_back_without_marker_text() {
+        // Broken JSON after the marker: no call, and no marker text in the content.
+        let (calls, remaining) =
+            parse_tool_calls("Hi [TOOL_CALLS]feed[ARGS]{\"x\": }", ModelFamily::Mistral);
+        assert!(calls.is_none());
+        assert!(!remaining.contains("[TOOL_CALLS]") && !remaining.contains("[ARGS]"));
+        // The v3 array form still wins when it is what follows the marker.
+        let (calls, _) = parse_tool_calls(
+            r#"[TOOL_CALLS] [{"name": "f", "arguments": {}, "id": "123456789"}]"#,
+            ModelFamily::Mistral,
+        );
+        assert_eq!(calls.unwrap()[0].id, "123456789");
+        // Markers not kept (keep-specials off): tc1's bare `name{json}` fallback is unchanged.
+        let (calls, _) = parse_tool_calls(r#"feed{"x": 1}"#, ModelFamily::Mistral);
+        assert_eq!(calls.unwrap()[0].function.name, "feed");
+    }
+
     // ---- parse_tool_calls: Mistral v3 ([TOOL_CALLS]) ----
 
     #[test]
@@ -2871,7 +4177,7 @@ mod tests {
     /// Parse `text` as `QwenCoder` with `tools`, returning each call's
     /// arguments as a JSON value.
     fn qxl_args(text: &str, tools: Option<&[serde_json::Value]>) -> Vec<serde_json::Value> {
-        let (calls, _) = parse_tool_calls_with_tools(text, ModelFamily::QwenCoder, tools);
+        let (calls, _) = parse_tool_calls_with_tools(text, ModelFamily::QwenCoder, tools, 0);
         calls
             .expect("tool call expected")
             .iter()
@@ -2891,7 +4197,8 @@ mod tests {
                 ("note", "None"),
             ],
         );
-        let (calls, _) = parse_tool_calls_with_tools(&text, ModelFamily::QwenCoder, Some(&tools));
+        let (calls, _) =
+            parse_tool_calls_with_tools(&text, ModelFamily::QwenCoder, Some(&tools), 0);
         let calls = calls.expect("one call");
         // Exact bytes the client receives (serde_json has preserve_order).
         assert_eq!(
@@ -3090,6 +4397,158 @@ mod tests {
         );
     }
 
+    // ---- W4 + QXL N1/N2 (0.9.2) ----
+
+    fn w4_tools() -> Vec<serde_json::Value> {
+        vec![serde_json::json!({"type": "function", "function": {
+            "name": "generate_image",
+            "description": "",
+            "parameters": {"type": "object", "properties": {
+                "prompt": {"type": "string"},
+                "size": {"type": "string"}
+            }, "required": ["prompt"]}
+        }})]
+    }
+
+    /// W4 (a): `qwen3.5-4b-int8-ov`, thinking off, 40 tools (Open `WebUI`) wrote the declared
+    /// parameter as `<prompt>…</prompt>` (raw text recorded only up to "A small red lighthouse
+    /// ..."; the rest of this fixture is reconstructed).
+    #[test]
+    fn qwen_xml_declared_parameter_as_name_tag() {
+        let text = "<tool_call>\n<function=generate_image>\n<prompt>A small red lighthouse on a \
+                    rocky shore at sunset</prompt>\n</function>\n</tool_call>";
+        let (calls, remaining) =
+            parse_tool_calls_with_tools(text, ModelFamily::QwenCoder, Some(&w4_tools()), 0);
+        let calls = calls.expect("the <prompt> tag is the declared parameter");
+        assert_eq!(
+            calls[0].function.arguments,
+            r#"{"prompt":"A small red lighthouse on a rocky shore at sunset"}"#
+        );
+        assert!(remaining.is_empty());
+        // Mixed forms; `<parameter=…>` wins for the same name; undeclared tags are ignored.
+        let text = "<tool_call>\n<function=generate_image>\n<parameter=prompt>\nfrom param\n\
+                    </parameter>\n<prompt>ignored</prompt>\n<size>512x512</size>\n<style>x</style>\n\
+                    </function>\n</tool_call>";
+        let args = qxl_args(text, Some(&w4_tools()));
+        assert_eq!(
+            args[0],
+            serde_json::json!({"prompt": "from param", "size": "512x512"})
+        );
+        // A `<NAME>` tag inside a `<parameter=…>` value is that value's text, not a parameter.
+        let text = "<tool_call>\n<function=generate_image>\n<parameter=prompt>\nsay <size>big</size>\n\
+                    </parameter>\n</function>\n</tool_call>";
+        let args = qxl_args(text, Some(&w4_tools()));
+        assert_eq!(
+            args[0],
+            serde_json::json!({"prompt": "say <size>big</size>"})
+        );
+    }
+
+    /// W4 (b): a call that misses a required parameter is not a call; the raw text is returned.
+    #[test]
+    fn qwen_xml_missing_required_parameter_is_no_call() {
+        let text = "<tool_call>\n<function=generate_image>\n<size>1x1</size>\n\
+                    </function>\n</tool_call>";
+        let (calls, remaining) =
+            parse_tool_calls_with_tools(text, ModelFamily::QwenCoder, Some(&w4_tools()), 0);
+        assert!(calls.is_none(), "never a silent {{}}");
+        assert_eq!(remaining, text);
+        // One incomplete call among complete ones: the whole reply is text.
+        let good = qxl_call("generate_image", &[("prompt", "ok")]);
+        let bad = qxl_call("generate_image", &[("size", "1x1")]);
+        let both = format!("{good}\n{bad}");
+        let (calls, remaining) =
+            parse_tool_calls_with_tools(&both, ModelFamily::QwenCoder, Some(&w4_tools()), 0);
+        assert!(calls.is_none());
+        assert_eq!(remaining, both);
+        // No schema → no required check (pre-0.9.2 behaviour).
+        let (calls, _) = parse_tool_calls(&bad, ModelFamily::QwenCoder);
+        assert!(calls.is_some());
+    }
+
+    /// R4: only top-level declared tags count; one nested in another parameter's value is
+    /// that value's text.
+    #[test]
+    fn qwen_xml_nested_declared_tag_is_not_a_parameter() {
+        let tools = vec![serde_json::json!({"type": "function", "function": {
+            "name": "write_page",
+            "parameters": {"type": "object", "properties": {
+                "content": {"type": "string"}, "title": {"type": "string"}
+            }, "required": ["content"]}
+        }})];
+        let text = "<tool_call>\n<function=write_page>\n<content><h1>x</h1><title>T</title></content>\n\
+                    </function>\n</tool_call>";
+        let args = qxl_args(text, Some(&tools));
+        assert_eq!(
+            args[0],
+            serde_json::json!({"content": "<h1>x</h1><title>T</title>"})
+        );
+        // Siblings at the top level are both read.
+        let text = "<tool_call>\n<function=write_page>\n<title>T</title>\n<content>c</content>\n\
+                    </function>\n</tool_call>";
+        let args = qxl_args(text, Some(&tools));
+        assert_eq!(args[0], serde_json::json!({"title": "T", "content": "c"}));
+    }
+
+    /// R5: the R19 evidence never shows `</prompt>` (reconstructed fixture: the recorded raw
+    /// text stops at "A small red lighthouse ..."). An unclosed declared tag takes the rest up
+    /// to `</function>`, only when no other declared tag follows.
+    #[test]
+    fn qwen_xml_unclosed_declared_tag_runs_to_function_end() {
+        let text = "<tool_call>\n<function=generate_image>\n<prompt>A small red lighthouse ...\n\
+                    </function>\n</tool_call>";
+        let args = qxl_args(text, Some(&w4_tools()));
+        assert_eq!(
+            args[0],
+            serde_json::json!({"prompt": "A small red lighthouse ..."})
+        );
+        // Without `</function>` it runs to the end of the block.
+        let text = "<tool_call>\n<function=generate_image>\n<prompt>lighthouse\n</tool_call>";
+        let args = qxl_args(text, Some(&w4_tools()));
+        assert_eq!(args[0], serde_json::json!({"prompt": "lighthouse"}));
+        // Another declared tag after it: the unclosed one is not guessed → required missing.
+        let text = "<tool_call>\n<function=generate_image>\n<prompt>lighthouse\n<size>1x1</size>\n\
+                    </function>\n</tool_call>";
+        let (calls, _) =
+            parse_tool_calls_with_tools(text, ModelFamily::QwenCoder, Some(&w4_tools()), 0);
+        assert!(calls.is_none());
+    }
+
+    /// QXL N1: JSON's `\/` inside a Python-ish container decodes to `/` instead of keeping the
+    /// whole value raw. `|` stands for a backslash.
+    #[test]
+    fn qwen_xml_container_escaped_slash_decodes() {
+        let tools = qxl_tools();
+        let raw = r"{'url': 'https:|/|/x.org|/a', 'ok': True}".replace('|', "\\");
+        let args = qxl_args(&qxl_call("configure", &[("opts", &raw)]), Some(&tools));
+        assert_eq!(
+            args[0]["opts"],
+            serde_json::json!({"url": "https://x.org/a", "ok": true})
+        );
+    }
+
+    /// QXL N2: `"nullable": true` on an `anyOf` member adds `null` like the top-level flag.
+    #[test]
+    fn qwen_xml_nullable_inside_any_of_member() {
+        let tools = vec![serde_json::json!({"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "s": {"anyOf": [{"type": "string", "nullable": true}, {"type": "integer"}]},
+                "t": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+            }}
+        }})];
+        let args = qxl_args(
+            &qxl_call("f", &[("s", "None"), ("t", "None")]),
+            Some(&tools),
+        );
+        assert_eq!(args[0]["s"], serde_json::Value::Null);
+        assert_eq!(args[0]["t"], serde_json::json!("None"));
+        assert_eq!(
+            declared_types(&tools[0]["function"]["parameters"]["properties"]["s"]),
+            Some(vec!["string", "null", "integer"])
+        );
+    }
+
     /// R5: an all-string `enum` without `type` is a string; a mixed one is no
     /// schema.
     #[test]
@@ -3108,7 +4567,7 @@ mod tests {
     fn qwen_xml_function_name_trimmed() {
         let tools = qxl_tools();
         let text = "<tool_call>\n<function= get_forecast >\n<parameter=metric>\nTrue\n</parameter>\n<parameter=city>\n123\n</parameter>\n</function>\n</tool_call>";
-        let (calls, _) = parse_tool_calls_with_tools(text, ModelFamily::QwenCoder, Some(&tools));
+        let (calls, _) = parse_tool_calls_with_tools(text, ModelFamily::QwenCoder, Some(&tools), 0);
         let calls = calls.expect("call");
         assert_eq!(calls[0].function.name, "get_forecast");
         assert_eq!(
@@ -3148,7 +4607,7 @@ mod tests {
         ];
         for (family, text) in samples {
             let plain = parse_tool_calls(text, family);
-            let typed = parse_tool_calls_with_tools(text, family, Some(&tools));
+            let typed = parse_tool_calls_with_tools(text, family, Some(&tools), 0);
             assert!(plain.0.is_some(), "{family:?} sample must parse");
             let plain_args: Vec<_> = plain
                 .0
@@ -3285,14 +4744,14 @@ mod tests {
     /// generation starts OUTSIDE thinking. If the caller still passes
     /// `starts_in_thinking = true`, `extract_thinking` takes the shape-(d)
     /// cut-off branch: the real answer is swallowed into reasoning and the
-    /// caller is handed a fabricated placeholder instead.
+    /// caller is handed an empty answer instead (r092-rcA D2: no placeholder).
     #[test]
     fn thinking_misroute_swallows_the_answer_when_starts_in_thinking_is_wrong() {
         let model_output = "The answer is 4.";
         let (thinking, answer) = extract_thinking(model_output, true);
         assert_eq!(
-            answer, "*(thinking was cut off by max_tokens limit)*",
-            "wrong starts_in_thinking must produce the fabricated placeholder \
+            answer, "",
+            "wrong starts_in_thinking must swallow the answer — the regression \
              this test exists to document"
         );
         assert_eq!(thinking.as_deref(), Some(model_output));
@@ -3320,7 +4779,7 @@ mod tests {
         let (calls_ok, _) = parse_tool_calls(&answer_ok, ModelFamily::Default);
         assert_eq!(calls_ok.expect("call must parse").len(), 1);
 
-        // Misrouted: `answer` is the placeholder, so there is nothing to parse.
+        // Misrouted: `answer` is empty, so there is nothing to parse.
         let (_, answer_bad) = extract_thinking(with_call, true);
         let (calls_bad, _) = parse_tool_calls(&answer_bad, ModelFamily::Default);
         assert!(
@@ -3686,11 +5145,14 @@ mod tests {
     }
 
     #[test]
-    fn thinking_unclosed_with_no_prefix_uses_placeholder() {
+    fn thinking_unclosed_with_no_prefix_yields_empty_answer() {
+        // r092-rcA D2: no fabricated "thinking was cut off" text — the
+        // streaming ScanState emits no content here either, and
+        // `finish_reason` tells the client why.
         let text = "<think>only thinking, no answer yet";
         let (thinking, answer) = extract_thinking(text, false);
-        assert!(thinking.is_some());
-        assert_eq!(answer, "*(thinking was cut off by max_tokens limit)*");
+        assert_eq!(thinking.as_deref(), Some("only thinking, no answer yet"));
+        assert_eq!(answer, "");
     }
 
     #[test]
@@ -3719,12 +5181,12 @@ mod tests {
     fn prefilled_thinking_never_closed_is_all_reasoning() {
         // Shape (d): prompt prefilled <think>, model never emitted the
         // closing tag before max_tokens — NO tags in the output at all. With
-        // starts_in_thinking the whole text is reasoning + placeholder answer;
+        // starts_in_thinking the whole text is reasoning + an empty answer;
         // without it (pre-fix behavior) it would all leak into content.
         let text = "Here's a thinking process:\n1. Analyze the request.";
         let (thinking, answer) = extract_thinking(text, true);
         assert_eq!(thinking.as_deref(), Some(text));
-        assert_eq!(answer, "*(thinking was cut off by max_tokens limit)*");
+        assert_eq!(answer, "");
     }
 
     #[test]
@@ -3903,13 +5365,73 @@ mod tests {
         let tmpl = r#"{{ raise_exception("unsupported role") }}"#;
         let err = build_prompt(&messages, None, tmpl, "", "", None, None).unwrap_err();
         assert!(err.to_string().contains("unsupported role"), "got: {err}");
+        // r092-rcA D4: typed, with the template's own reason; the text is unchanged.
+        let raised = err.downcast_ref::<TemplateRaised>().unwrap();
+        assert_eq!(raised.reason(), "unsupported role");
+        assert!(
+            err.to_string()
+                .starts_with("chat template render failed: invalid operation: unsupported role"),
+            "got: {err}"
+        );
+    }
+
+    fn refusal(messages: &[serde_json::Value], tmpl: &str) -> Option<String> {
+        template_refusal(messages, None, tmpl, "", "", &TemplateKwargs::default())
+    }
+
+    /// r092-rcA D4: only the template's own `raise_exception` is a refusal — also when it is
+    /// called from a macro or a loop — never another render error (minijinja ≠ `GenAI`'s minja).
+    #[test]
+    fn template_refusal_is_only_the_templates_own_raise() {
+        let user = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        assert_eq!(refusal(&user, "{{ messages[0].content }}"), None);
+        assert_eq!(
+            refusal(&user, "{{ raise_exception('No user query found') }}").as_deref(),
+            Some("No user query found")
+        );
+        let in_macro = "{% macro check(m) %}{% if m.role != 'system' %}\
+                        {{ raise_exception('System message must be at the beginning.') }}\
+                        {% endif %}{% endmacro %}\
+                        {% for m in messages %}{{ check(m) }}{% endfor %}";
+        assert_eq!(
+            refusal(&user, in_macro).as_deref(),
+            Some("System message must be at the beginning.")
+        );
+        // Other failures are not refusals: unknown function, type error.
+        for other in ["{{ no_such_function() }}", "{{ 'x' + 1 }}"] {
+            assert_eq!(refusal(&user, other), None, "{other}");
+            let err = build_prompt(&user, None, other, "", "", None, None).unwrap_err();
+            assert!(err.downcast_ref::<TemplateRaised>().is_none(), "{other}");
+        }
+    }
+
+    /// r092-rcA D4 × N1: with tool-call history the refusal follows the render with the
+    /// client's string `arguments` (the wire form); a raise on the mapping alone is not one.
+    #[test]
+    fn template_refusal_follows_the_string_arguments_render() {
+        let history = args_history(r#"{"a": 1}"#);
+        let mapping_only = format!(
+            "{{% if {ARGS} is mapping %}}{{{{ raise_exception('mapping') }}}}{{% endif %}}ok"
+        );
+        assert_eq!(refusal(&history, &mapping_only), None);
+        let both = format!(
+            "{{% if {ARGS} is mapping %}}{{{{ raise_exception('first') }}}}\
+             {{% else %}}{{{{ raise_exception('second') }}}}{{% endif %}}"
+        );
+        assert_eq!(refusal(&history, &both).as_deref(), Some("second"));
+        // The string render fails some other way: not a refusal.
+        let string_other = format!(
+            "{{% if {ARGS} is mapping %}}{{{{ raise_exception('first') }}}}\
+             {{% else %}}{{{{ no_such_function() }}}}{{% endif %}}"
+        );
+        assert_eq!(refusal(&history, &string_other), None);
     }
 
     // ---- gen_call_id ----
 
     #[test]
     fn call_id_format_is_call_plus_8_hex() {
-        let id = gen_call_id(0, "f", "{}");
+        let id = gen_call_id(0, 0, "f", "{}");
         assert!(id.starts_with("call_"));
         let hex = &id["call_".len()..];
         assert_eq!(hex.len(), 8);
@@ -3918,14 +5440,39 @@ mod tests {
 
     #[test]
     fn call_id_distinct_for_distinct_index() {
-        assert_ne!(gen_call_id(0, "f", "{}"), gen_call_id(1, "f", "{}"));
+        assert_ne!(gen_call_id(0, 0, "f", "{}"), gen_call_id(0, 1, "f", "{}"));
+    }
+
+    #[test]
+    fn call_id_differs_across_request_salts_and_keeps_its_shape() {
+        let a = gen_call_id(call_id_salt("chatcmpl-rv-1-1"), 0, "f", "{}");
+        let b = gen_call_id(call_id_salt("chatcmpl-rv-1-2"), 0, "f", "{}");
+        assert_ne!(a, b);
+        for id in [&a, &b] {
+            assert_eq!(id.len(), "call_".len() + 8);
+            assert!(id["call_".len()..].chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        // In-response distinctness still holds under one salt.
+        let s = call_id_salt("chatcmpl-rv-1-3");
+        assert_ne!(gen_call_id(s, 0, "f", "{}"), gen_call_id(s, 1, "f", "{}"));
+        // Through the parser: same text, two requests → different ids.
+        let text = "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>";
+        let id_in = |salt| {
+            parse_tool_calls_with_tools(text, ModelFamily::Default, None, salt)
+                .0
+                .unwrap()[0]
+                .id
+                .clone()
+        };
+        assert_ne!(id_in(call_id_salt("r1")), id_in(call_id_salt("r2")));
+        assert_eq!(id_in(7), id_in(7));
     }
 
     #[test]
     fn call_id_deterministic_for_same_inputs() {
         assert_eq!(
-            gen_call_id(3, "f", r#"{"a":1}"#),
-            gen_call_id(3, "f", r#"{"a":1}"#)
+            gen_call_id(0, 3, "f", r#"{"a":1}"#),
+            gen_call_id(0, 3, "f", r#"{"a":1}"#)
         );
     }
 
@@ -4357,12 +5904,14 @@ mod tests {
             reasoning_effort: Some("high"),
             preserve_thinking: Some(false),
         };
-        assert_eq!(render(&all), "et=true;re=high;pt=false;x=U;bos=<s>");
+        // minijinja 2.24 prints a boolean as `True`/`False`, matching HF's Python Jinja
+        // stringification (2.21 printed `true`/`false`).
+        assert_eq!(render(&all), "et=True;re=high;pt=False;x=U;bos=<s>");
         // The old entry point keeps its behaviour: off → reasoning_effort "none".
         let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let old =
             build_prompt(&msgs, None, KWARGS_PROBE, "</s>", "<s>", Some(false), None).unwrap();
-        assert_eq!(old, "et=false;re=none;pt=U;x=U;bos=<s>");
+        assert_eq!(old, "et=False;re=none;pt=U;x=U;bos=<s>");
     }
 
     #[test]
@@ -4415,5 +5964,618 @@ mod tests {
         ] {
             assert!(!a.contains("cut off"));
         }
+    }
+
+    // ---- Stock Bielik-11B-v3.1 template (r092-tc1): generation tags + loop controls ----
+    //
+    // Fixtures in tests/fixtures/bielik31/: the stock template (sha256 0d0cfaab…fefd70, as
+    // embedded in the IR's tokenizer_config.json) and five prompts rendered by HF
+    // `apply_chat_template` (Python Jinja) at 2026-11-25, a Wednesday night. The inputs below
+    // are reconstructed from those renders. Expected bytes do not depend on boolean
+    // stringification (no boolean is printed), so they hold for minijinja 2.21 and 2.24 alike.
+
+    const BIELIK31: &str = include_str!("../tests/fixtures/bielik31/chat_template.jinja");
+
+    fn bielik_render(
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+    ) -> String {
+        // 23:00 → the template's "night" (hour < 5 or >= 22).
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-25T23:00:00+01:00").unwrap();
+        let outcome = render_prompt_at(
+            messages,
+            tools,
+            BIELIK31,
+            "<|im_end|>",
+            "<s>",
+            &TemplateKwargs::default(),
+            None,
+            now,
+        );
+        assert_eq!(outcome.renders, 1, "the stock template needs no N1 retry");
+        outcome.result.unwrap()
+    }
+
+    fn bielik_weather_tool() -> serde_json::Value {
+        serde_json::json!({"type": "function", "function": {"name": "get_weather",
+            "description": "Pogoda w mieście", "parameters": {"type": "object",
+            "properties": {"city": {"type": "string"}}, "required": ["city"]}}})
+    }
+
+    fn assert_same_text(got: &str, want: &str) {
+        if got != want {
+            let at = got
+                .bytes()
+                .zip(want.bytes())
+                .position(|(a, b)| a != b)
+                .unwrap_or(got.len().min(want.len()));
+            panic!(
+                "render differs at byte {at} (got {} bytes, want {}):\n got: {:?}\nwant: {:?}",
+                got.len(),
+                want.len(),
+                &got[at.saturating_sub(40)..(at + 80).min(got.len())],
+                &want[at.saturating_sub(40)..(at + 80).min(want.len())]
+            );
+        }
+    }
+
+    #[test]
+    fn generation_tags_become_noop_blocks_keeping_whitespace_markers() {
+        assert_eq!(
+            strip_generation_tags("a{%- generation %}b{%- endgeneration %}c"),
+            "a{%- if true %}b{%- endif %}c"
+        );
+        assert_eq!(
+            strip_generation_tags("{% generation -%}x{%+endgeneration+%}"),
+            "{% if true -%}x{%+ endif +%}"
+        );
+        // Other statements are untouched (borrowed, no copy).
+        assert!(matches!(
+            strip_generation_tags("{% if generation %}{% endif %}"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // Whitespace parity: the stripped block renders as if the tags were absent.
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let with = "A\n    {%- generation %}\n  B{%- endgeneration %}\nC";
+        let without = "A\n    {%- if true %}\n  B{%- endif %}\nC";
+        assert_eq!(
+            build_prompt(&msgs, None, with, "", "", None, None).unwrap(),
+            build_prompt(&msgs, None, without, "", "", None, None).unwrap()
+        );
+    }
+
+    #[test]
+    fn loop_break_and_continue_are_supported() {
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let tmpl = "{% for i in [1, 2, 3, 4] %}{% if i == 2 %}{% continue %}{% endif %}\
+                    {% if i == 4 %}{% break %}{% endif %}{{ i }}{% endfor %}";
+        assert_eq!(
+            build_prompt(&msgs, None, tmpl, "", "", None, None).unwrap(),
+            "13"
+        );
+    }
+
+    // ---- r092-sp: the shipped official Bielik v3.0 template (templates/bielik.jinja) ----
+    // Goldens: tests/fixtures/bielik30/*.hf.txt, rendered by gen_expected.py (jinja2 with HF's
+    // environment and json.dumps `tojson`).
+
+    fn bielik30_render(messages: &[serde_json::Value], enable_thinking: Option<bool>) -> String {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Pogoda dla miasta (°C)",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string", "description": "Miasto, np. Kraków"}},
+                    "required": ["city"]
+                }
+            }
+        })];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00+01:00").unwrap();
+        let outcome = render_prompt_at(
+            messages,
+            Some(&tools),
+            crate::model_manager::template::BIELIK_V30_TEMPLATE,
+            "<|im_end|>",
+            "<s>",
+            &TemplateKwargs::from_enable_thinking(enable_thinking),
+            None,
+            now,
+        );
+        outcome.result.unwrap()
+    }
+
+    #[test]
+    fn bielik30_tools_render_matches_hf_with_tojson_indent() {
+        let msgs = [serde_json::json!({"role": "user", "content": "Jaka jest pogoda w Krakowie?"})];
+        assert_eq!(
+            bielik30_render(&msgs, Some(false)),
+            include_str!("../tests/fixtures/bielik30/tools_thinking_off.hf.txt")
+        );
+        let msgs = [
+            serde_json::json!({"role": "system", "content": "Jesteś pomocnym asystentem."}),
+            serde_json::json!({"role": "user", "content": "Pogoda w Gdańsku?"}),
+        ];
+        assert_eq!(
+            bielik30_render(&msgs, Some(true)),
+            include_str!("../tests/fixtures/bielik30/system_tools_thinking_on.hf.txt")
+        );
+    }
+
+    #[test]
+    fn the_shipped_bielik_template_is_the_upstream_file() {
+        use sha2::Digest as _;
+        let t = crate::model_manager::template::BIELIK_V30_TEMPLATE;
+        // R7: the full sha256 of the upstream file (bielik-tools
+        // `tools/bielik_advanced_chat_template.jinja`), checked when it was copied.
+        let digest = sha2::Sha256::digest(t.as_bytes());
+        let hex = digest.iter().fold(String::new(), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        assert_eq!(
+            hex,
+            "8c6f17d9778354605e5e300c98704fd44f4d0bcbd23b08b0a59db05f54efd78c"
+        );
+        assert_eq!(t.len(), 5213);
+        assert!(t.starts_with("{#- Control tags (<|im_start|>, <|im_end|>, <think>"));
+        assert!(t.contains("{{- \"<think>\\n\\n</think>\\n\\n\"}}"));
+    }
+
+    #[test]
+    fn tojson_honours_hf_keyword_arguments() {
+        let render = |expr: &str, v: serde_json::Value| {
+            let mut env = Environment::new();
+            env.add_filter("tojson", tojson_py);
+            env.render_str(
+                &format!("{{{{ v | {expr} }}}}"),
+                minijinja::context! { v => v },
+            )
+        };
+        let v = serde_json::json!({"b": [1, 2], "a": "zażółć", "e": {}, "f": []});
+        // No keyword: unchanged (spaced separators, one line, raw UTF-8).
+        assert_eq!(
+            render("tojson", v.clone()).unwrap(),
+            r#"{"b": [1, 2], "a": "zażółć", "e": {}, "f": []}"#
+        );
+        assert_eq!(
+            render("tojson(indent=2)", v.clone()).unwrap(),
+            "{\n  \"b\": [\n    1,\n    2\n  ],\n  \"a\": \"zażółć\",\n  \"e\": {},\n  \"f\": []\n}"
+        );
+        assert_eq!(
+            render("tojson(sort_keys=true, separators=(',', ':'))", v.clone()).unwrap(),
+            r#"{"a":"zażółć","b":[1,2],"e":{},"f":[]}"#
+        );
+        assert_eq!(
+            render("tojson(ensure_ascii=true)", serde_json::json!("ż😀")).unwrap(),
+            // `"ż😀"`, built from parts so no tool rewrites the escapes.
+            format!("\"{0}u017c{0}ud83d{0}ude00\"", '\\')
+        );
+        assert_eq!(
+            render("tojson(indent=none)", serde_json::json!([1])).unwrap(),
+            "[1]"
+        );
+        // An unknown keyword is still an error.
+        assert!(render("tojson(indnet=4)", v).is_err());
+    }
+
+    #[test]
+    fn stock_bielik31_template_now_compiles() {
+        assert!(BIELIK31.contains("{%- generation %}") && BIELIK31.contains("{%- break -%}"));
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        build_prompt(&msgs, None, BIELIK31, "<|im_end|>", "<s>", None, None).unwrap();
+    }
+
+    #[test]
+    fn bielik31_golden_a_plain() {
+        let msgs =
+            vec![serde_json::json!({"role": "user", "content": "Co przedstawia polskie godło?"})];
+        assert_same_text(
+            &bielik_render(&msgs, None),
+            include_str!("../tests/fixtures/bielik31/a_plain.hf.txt"),
+        );
+    }
+
+    #[test]
+    fn bielik31_golden_b_system_user() {
+        let msgs = vec![
+            serde_json::json!({"role": "system", "content": "Odpowiadaj krótko, po polsku."}),
+            serde_json::json!({"role": "user", "content": "Jak masz na imię?"}),
+        ];
+        assert_same_text(
+            &bielik_render(&msgs, None),
+            include_str!("../tests/fixtures/bielik31/b_system_user.hf.txt"),
+        );
+    }
+
+    #[test]
+    fn bielik31_golden_c_multiturn() {
+        let msgs = vec![
+            serde_json::json!({"role": "user", "content": "Cześć!"}),
+            serde_json::json!({"role": "assistant", "content": "Dzień dobry! W czym mogę pomóc?"}),
+            serde_json::json!({"role": "user", "content": "Podaj stolicę Polski."}),
+            serde_json::json!({"role": "assistant", "content": "Warszawa."}),
+            serde_json::json!({"role": "user", "content": "A Francji?"}),
+        ];
+        assert_same_text(
+            &bielik_render(&msgs, None),
+            include_str!("../tests/fixtures/bielik31/c_multiturn.hf.txt"),
+        );
+    }
+
+    #[test]
+    fn bielik31_golden_d_tools_user() {
+        let msgs = vec![serde_json::json!({"role": "user", "content": "Jaka pogoda w Krakowie?"})];
+        let tools = vec![bielik_weather_tool()];
+        assert_same_text(
+            &bielik_render(&msgs, Some(&tools)),
+            include_str!("../tests/fixtures/bielik31/d_tools_user.hf.txt"),
+        );
+    }
+
+    #[test]
+    fn bielik31_golden_e_toolcall_history() {
+        let msgs = vec![
+            serde_json::json!({"role": "user", "content": "Jaka pogoda w Krakowie?"}),
+            serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call_1",
+                "type": "function", "function": {"name": "get_weather",
+                "arguments": "{\"city\": \"Krakow\"}"}}]}),
+            serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "12C, deszcz"}),
+            serde_json::json!({"role": "user", "content": "Dzięki. A czy brać parasol?"}),
+        ];
+        let tools = vec![bielik_weather_tool()];
+        assert_same_text(
+            &bielik_render(&msgs, Some(&tools)),
+            include_str!("../tests/fixtures/bielik31/e_toolcall_history.hf.txt"),
+        );
+    }
+
+    #[test]
+    fn bielik31_golden_e_through_the_text_path_normalisation() {
+        // The real request shape: `content: null` beside tool_calls, arguments as a JSON
+        // string — normalised by messages_to_template_values (D3 empty content, U3 object
+        // arguments rendered by the template's own `tojson`).
+        let messages: Vec<crate::handlers::chat::ChatMessage> =
+            serde_json::from_value(serde_json::json!([
+                {"role": "user", "content": "Jaka pogoda w Krakowie?"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1",
+                    "type": "function", "function": {"name": "get_weather",
+                    "arguments": "{\"city\":\"Krakow\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "12C, deszcz"},
+                {"role": "user", "content": "Dzięki. A czy brać parasol?"}
+            ]))
+            .unwrap();
+        let msgs = crate::handlers::chat::messages_to_template_values(&messages);
+        let tools = vec![bielik_weather_tool()];
+        assert_same_text(
+            &bielik_render(&msgs, Some(&tools)),
+            include_str!("../tests/fixtures/bielik31/e_toolcall_history.hf.txt"),
+        );
+    }
+
+    #[test]
+    fn from_json_passes_structured_values_through() {
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi",
+            "a": "{\"k\": 1}", "b": {"k": 2}})];
+        let tmpl = "{{ (messages[0].a | from_json).k }}{{ (messages[0].b | from_json).k }}";
+        assert_eq!(
+            build_prompt(&msgs, None, tmpl, "", "", None, None).unwrap(),
+            "12"
+        );
+    }
+
+    // ---- R1: history arguments as a mapping that renders as the client's string ----
+
+    fn args_history(raw: &str) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1",
+            "type": "function", "function": {"name": "f", "arguments": raw}}]}),
+        ]
+    }
+
+    fn render_args(raw: &str, tmpl: &str) -> String {
+        build_prompt(&args_history(raw), None, tmpl, "", "", None, None).unwrap()
+    }
+
+    const ARGS: &str = "messages[0].tool_calls[0].function.arguments";
+
+    #[test]
+    fn bare_printed_arguments_are_the_client_string_verbatim() {
+        // gpt-oss harmony (`{{- tool_call.arguments }}`, no tojson on purpose).
+        let raw = r#"{"ok": true, "n": null,"big":12345678901234567890 , "s":"Kraków"}"#;
+        assert_eq!(render_args(raw, &format!("{{{{- {ARGS} }}}}")), raw);
+        assert_eq!(render_args(raw, &format!("{{{{ {ARGS}|string }}}}")), raw);
+        assert_eq!(
+            render_args(raw, &format!("{{{{ 'a' ~ {ARGS} }}}}")),
+            format!("a{raw}")
+        );
+        let gpt_oss = "{%- for m in messages %}{%- for tool_call in m.tool_calls %}\
+            <|message|>{{- tool_call.function.arguments }}<|call|>{%- endfor %}{%- endfor %}";
+        let raw = r#"{"ok": true, "n": null}"#;
+        assert_eq!(
+            render_args(raw, gpt_oss),
+            format!("<|message|>{raw}<|call|>")
+        );
+    }
+
+    #[test]
+    fn history_arguments_behave_as_a_mapping() {
+        let raw = r#"{"ok": true, "n": null, "city": "Hanoi"}"#;
+        assert_eq!(
+            render_args(
+                raw,
+                &format!("{{% for k, v in {ARGS}|items %}}{{{{ k }}}}={{{{ v }}}};{{% endfor %}}")
+            ),
+            "ok=True;n=None;city=Hanoi;"
+        );
+        assert_eq!(
+            render_args(
+                raw,
+                &format!("{{% for k, v in {ARGS}.items() %}}{{{{ k }}}};{{% endfor %}}")
+            ),
+            "ok;n;city;"
+        );
+        assert_eq!(
+            render_args(raw, &format!("{{{{ {ARGS}|tojson }}}}")),
+            r#"{"ok": true, "n": null, "city": "Hanoi"}"#
+        );
+        assert_eq!(
+            render_args(
+                raw,
+                &format!("{{{{ {ARGS} is mapping }}}}|{{{{ {ARGS} is string }}}}")
+            ),
+            "True|False"
+        );
+        assert_eq!(
+            render_args(
+                raw,
+                &format!(
+                    "{{{{ {ARGS}.city }}}}{{{{ {ARGS}['ok'] }}}}{{{{ 'n' in {ARGS} }}}}{{{{ {ARGS}|length }}}}"
+                )
+            ),
+            "HanoiTrueTrue3"
+        );
+        // Qwen3-Coder: `arguments|from_json` on the mapping passes it through.
+        assert_eq!(
+            render_args(raw, &format!("{{{{ ({ARGS}|from_json).city }}}}")),
+            "Hanoi"
+        );
+    }
+
+    #[test]
+    fn non_object_argument_strings_stay_strings() {
+        // `""` left this list in R6: an empty string is now an empty mapping (below).
+        for raw in ["not json", "[1, 2]", "\"x\""] {
+            assert_eq!(
+                render_args(raw, &format!("{{{{ {ARGS} is string }}}}:{{{{ {ARGS} }}}}")),
+                format!("True:{raw}")
+            );
+        }
+    }
+
+    // ---- R6: empty / whitespace-only arguments are an empty mapping ----
+
+    /// Qwen3.5/3.6 stock fragment (`tool_call.arguments|items`).
+    const QWEN35_ARGS: &str = "{%- for m in messages %}{%- for tool_call in m.tool_calls %}\
+        {%- if tool_call.function is defined %}{%- set tool_call = tool_call.function %}{%- endif %}\
+        {{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}\
+        {%- if tool_call.arguments is defined %}\
+        {%- for args_name, args_value in tool_call.arguments|items %}\
+        {{- '<parameter=' + args_name + '>\\n' }}{{- args_value | string }}{{- '\\n</parameter>\\n' }}\
+        {%- endfor %}{%- endif %}{{- '</function>\\n</tool_call>' }}{%- endfor %}{%- endfor %}";
+
+    /// Qwen3-Coder stock fragment (`tool_call.arguments | from_json`, then `|items`).
+    const QWEN3_CODER_ARGS: &str = "{%- for m in messages %}{%- for tool_call in m.tool_calls %}\
+        {%- if tool_call.function is defined %}{%- set tool_call = tool_call.function %}{%- endif %}\
+        {{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}\
+        {%- if tool_call.arguments is defined %}\
+        {%- set arguments = tool_call.arguments | from_json %}\
+        {%- for args_name, args_value in arguments|items %}\
+        {{- '<parameter=' + args_name + '>\\n' }}{{- args_value | string }}{{- '\\n</parameter>\\n' }}\
+        {%- endfor %}{%- endif %}{{- '</function>\\n</tool_call>' }}{%- endfor %}{%- endfor %}";
+
+    #[test]
+    fn empty_arguments_render_as_no_parameters_on_qwen_templates() {
+        for raw in ["", " ", "\n", " \t\r\n "] {
+            for tmpl in [QWEN35_ARGS, QWEN3_CODER_ARGS] {
+                assert_eq!(
+                    render_args(raw, tmpl),
+                    "<tool_call>\n<function=f>\n</function>\n</tool_call>",
+                    "raw = {raw:?}"
+                );
+            }
+        }
+        // The same fragments still render a real object's parameters.
+        for tmpl in [QWEN35_ARGS, QWEN3_CODER_ARGS] {
+            assert_eq!(
+                render_args(r#"{"city": "Hanoi"}"#, tmpl),
+                "<tool_call>\n<function=f>\n<parameter=city>\nHanoi\n</parameter>\n</function>\n</tool_call>"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_arguments_are_an_empty_mapping_printing_the_client_bytes() {
+        for raw in ["", "  ", "\n"] {
+            assert_eq!(
+                render_args(
+                    raw,
+                    &format!(
+                        "{{{{ {ARGS} is mapping }}}}|{{{{ {ARGS} is string }}}}|{{{{ {ARGS}|length }}}}|{{{{ {ARGS}|tojson }}}}|[{{{{ {ARGS} }}}}]"
+                    )
+                ),
+                format!("True|False|0|{{}}|[{raw}]"),
+                "raw = {raw:?}"
+            );
+            // Behaviour changes pinned (review R3): an empty mapping is falsy — a
+            // whitespace-only string used to be truthy — and no longer equals `""`.
+            assert_eq!(
+                render_args(
+                    raw,
+                    &format!(
+                        "{{% if {ARGS} %}}truthy{{% else %}}falsy{{% endif %}}|{{{{ {ARGS} == '' }}}}"
+                    )
+                ),
+                "falsy|False",
+                "raw = {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_json_whitespace_makes_arguments_empty() {
+        // NBSP (and other non-JSON whitespace) is not JSON whitespace: the string stays a string.
+        for raw in ["\u{a0}", " \u{a0}\n", "\u{2003}"] {
+            assert_eq!(
+                render_args(raw, &format!("{{{{ {ARGS} is string }}}}:{{{{ {ARGS} }}}}")),
+                format!("True:{raw}"),
+                "raw = {raw:?}"
+            );
+        }
+    }
+
+    // ---- N1: one retry with string arguments when the mapping render fails ----
+
+    fn outcome_for(messages: &[serde_json::Value], tmpl: &str) -> RenderOutcome {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00+01:00").unwrap();
+        render_prompt_at(
+            messages,
+            None,
+            tmpl,
+            "",
+            "",
+            &TemplateKwargs::default(),
+            None,
+            now,
+        )
+    }
+
+    /// A template that concatenates `arguments` as a string (a type error for string + map).
+    fn concat_template() -> String {
+        format!("{{{{ 'x' + {ARGS} }}}}")
+    }
+
+    #[test]
+    fn string_concatenating_template_renders_with_the_client_string() {
+        let raw = r#"{"city":"Kraków", "n": 12345678901234567890}"#;
+        let outcome = outcome_for(&args_history(raw), &concat_template());
+        assert_eq!(outcome.renders, 2);
+        assert!(outcome.used_string_arguments());
+        assert_eq!(outcome.result.unwrap(), format!("x{raw}"));
+        // R6's empty mapping is rescued the same way.
+        let outcome = outcome_for(&args_history(" "), &concat_template());
+        assert_eq!(outcome.result.unwrap(), "x ");
+        // The public path returns the same prompt.
+        assert_eq!(
+            build_prompt_for_model(
+                "n1-test-public-path",
+                &args_history(raw),
+                None,
+                &concat_template(),
+                "",
+                "",
+                &TemplateKwargs::default(),
+            )
+            .unwrap(),
+            format!("x{raw}")
+        );
+    }
+
+    #[test]
+    fn unrelated_failure_returns_its_first_error_after_at_most_two_renders() {
+        let outcome = outcome_for(
+            &args_history(r#"{"a": 1}"#),
+            "{{ raise_exception('boom') }}",
+        );
+        assert_eq!(outcome.renders, 2);
+        assert!(!outcome.used_string_arguments());
+        let err = outcome.result.unwrap_err().to_string();
+        assert!(err.contains("boom"), "{err}");
+        // The first render's error is the one reported, not the retry's.
+        let tmpl = format!(
+            "{{% if {ARGS} is mapping %}}{{{{ raise_exception('first') }}}}\
+             {{% else %}}{{{{ raise_exception('second') }}}}{{% endif %}}"
+        );
+        let err = outcome_for(&args_history(r#"{"a": 1}"#), &tmpl)
+            .result
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("first") && !err.contains("second"), "{err}");
+    }
+
+    #[test]
+    fn no_retry_without_a_mapping() {
+        // Non-object arguments, and no tool calls at all: one render, its error.
+        for msgs in [
+            args_history("not json"),
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+        ] {
+            let outcome = outcome_for(&msgs, "{{ raise_exception('boom') }}");
+            assert_eq!(outcome.renders, 1);
+            assert!(outcome.result.unwrap_err().to_string().contains("boom"));
+        }
+        // A template that does not compile is not rendered at all.
+        let outcome = outcome_for(&args_history(r#"{"a": 1}"#), "{% if %}");
+        assert_eq!(outcome.renders, 0);
+        assert!(outcome.result.is_err());
+    }
+
+    #[test]
+    fn mapping_template_takes_the_first_render() {
+        let outcome = outcome_for(&args_history(r#"{"city": "Hanoi"}"#), QWEN35_ARGS);
+        assert_eq!(outcome.renders, 1);
+        assert_eq!(
+            outcome.result.unwrap(),
+            "<tool_call>\n<function=f>\n<parameter=city>\nHanoi\n</parameter>\n</function>\n</tool_call>"
+        );
+    }
+
+    #[test]
+    fn string_arguments_warn_is_logged_once_per_model() {
+        let warned = Mutex::new(HashSet::new());
+        let retried = || outcome_for(&args_history(r#"{"a": 1}"#), &concat_template());
+        let (first, logged) = finish_render(retried(), Some("model-a"), &warned);
+        assert!(first.is_ok() && logged, "first request logs");
+        let (second, logged) = finish_render(retried(), Some("model-a"), &warned);
+        assert!(second.is_ok() && !logged, "second request does not");
+        let (_, logged) = finish_render(retried(), Some("model-b"), &warned);
+        assert!(logged, "another model logs its own");
+        // A first-render success or a failed retry never logs.
+        let plain = outcome_for(&args_history(r#"{"a": 1}"#), QWEN35_ARGS);
+        let (_, logged) = finish_render(plain, Some("model-c"), &warned);
+        let failed = outcome_for(&args_history(r#"{"a": 1}"#), "{{ raise_exception('x') }}");
+        let (_, logged_failed) = finish_render(failed, Some("model-c"), &warned);
+        assert!(!logged && !logged_failed);
+        let set = warned.lock().unwrap();
+        assert_eq!(set.len(), 2);
+        assert!(!set.contains("model-c"));
+    }
+
+    #[test]
+    fn public_path_warns_once_under_the_model_id() {
+        // Review R1: through `build_prompt_for_model` and the process-wide set. The id is
+        // unique to this test, so parallel tests cannot touch its entry.
+        let id = "n1-review-r1-public-path-model";
+        let call = || {
+            build_prompt_for_model_logged(
+                id,
+                &args_history(r#"{"a": 1}"#),
+                None,
+                &concat_template(),
+                "",
+                "",
+                &TemplateKwargs::default(),
+            )
+        };
+        assert!(!string_arguments_warned_for(id));
+        let (first, logged) = call();
+        assert_eq!(first.unwrap(), r#"x{"a": 1}"#);
+        assert!(logged, "the first request logs");
+        // Keyed by the model id, not "unknown".
+        assert!(string_arguments_warned_for(id));
+        let (second, logged) = call();
+        assert!(second.is_ok() && !logged, "the second request does not");
     }
 }

@@ -165,9 +165,9 @@ pub struct PatchArgs {
     /// placement-affecting — rejected while the model is Ready (evict first)
     #[arg(long)]
     pub device: Option<String>,
-    /// clear the device override: the server places the model again (the global config
-    /// device only with default_placement: "device")
-    #[arg(long)]
+    /// clear the device override: the server places the model again
+    /// (the global config device only with default_placement: "device")
+    #[arg(long, verbatim_doc_comment)]
     pub clear_device: bool,
     /// eviction grace window in seconds
     #[arg(long)]
@@ -175,17 +175,17 @@ pub struct PatchArgs {
     /// clear the override back to the global eviction_grace_secs default
     #[arg(long)]
     pub clear_eviction_grace_secs: bool,
-    /// default thinking budget in tokens (0 = thinking off). STRICT: a request that thinks past
-    /// it ends with finish_reason "length" and normally no answer
-    #[arg(long)]
+    /// default thinking budget in tokens (0 = thinking off). STRICT: a
+    /// request that thinks past it ends with finish_reason "length" and
+    /// normally no answer
+    #[arg(long, verbatim_doc_comment)]
     pub thinking_budget_tokens: Option<u32>,
     /// clear the model's default thinking budget (no budget)
     #[arg(long)]
     pub clear_thinking_budget_tokens: bool,
     #[command(flatten)]
     pub sampling: SamplingFlags,
-    /// drop this model's operator sampling values (back to generation_config.json / server
-    /// defaults)
+    /// drop the operator sampling values (back to generation_config.json / server defaults)
     #[arg(long)]
     pub clear_sampling: bool,
 }

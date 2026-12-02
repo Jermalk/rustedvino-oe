@@ -811,6 +811,9 @@ pub fn spawn_engine(
     let thread = std::thread::Builder::new()
         .name("cb-engine".to_owned())
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             tracing::info!(
                 model_id = model_id_log,
                 kind = ModelKind::TextGen.label(),
@@ -1254,11 +1257,12 @@ fn handle_command<E: CbEngineOps>(
             }
         }
         // There is no explicit per-request cancel command: a client disconnect
-        // is detected *lazily* on the next step that produces a token for the
-        // request (its closed `token_tx` → `deliver_or_drop` → the `disconnected`
-        // path in `step_and_route`, which calls `engine.drop_request` and frees
-        // the slot). Cancellation is therefore eventual, bounded by one step —
-        // never claim it is immediate.
+        // is detected at the start of the next engine step (`drop_closed_routes`
+        // checks every route's `token_tx.is_closed()`, r092-rcA O1), or, mid-step,
+        // when a token for it cannot be delivered (`deliver_or_drop` → the
+        // `disconnected` path); both call `engine.drop_request` and free the slot.
+        // Cancellation is therefore eventual, bounded by one step — never claim
+        // it is immediate (an idle engine with no step running sees it on its next step).
         // Tokenizer requests are processed inline between model steps. Encoding
         // is microseconds against a ~15 ms step, so the brief engine-thread
         // occupancy is negligible. The reply receiver may already be gone (the
@@ -1303,6 +1307,12 @@ fn deliver_or_drop(req: &ActiveRequest, id: u64, event: StreamEvent) -> bool {
             true
         }
         Err(TrySendError::Closed(_)) => {
+            // r092-rp item 2: the handler ended the reply at a client stop string (it marked the
+            // receiver before dropping it) — not a disconnect; the route's removal logs it at
+            // DEBUG and records it as finished (`record_server_ended`).
+            if req.token_tx.ended_by_server() {
+                return true;
+            }
             // Receiver dropped — the client (or its cancelled HTTP handler
             // future) disconnected. `AdmittedTokensGuard`/the semaphore
             // permit still release correctly via routes.remove's Drop chain
@@ -1344,6 +1354,28 @@ fn finish_usage(req: &ActiveRequest, id: u64, metrics: &HotMetrics) -> bool {
     deliver_or_drop(req, id, StreamEvent::ReasoningTokens(reasoning.tokens))
 }
 
+/// r092-rp item 2: a request whose reply the server ended at a client stop string before the
+/// engine's own end (the handler marked the receiver, [`TokenSender::ended_by_server`]) is a
+/// finished request: one DEBUG line instead of the "client disconnected" INFO, and the same
+/// finished-request series as [`finish_usage`] + the duration (tokens up to the cancel). Called
+/// once, where its route is removed without having finished (after-step cancel or the sweep).
+fn record_server_ended(req: &ActiveRequest, id: u64, metrics: &HotMetrics) {
+    let reasoning = req.tally.resolve(req.reasoning);
+    tracing::debug!(
+        request_id = id,
+        prompt_tokens = req.prompt_tokens,
+        generated_tokens = req.generated_tokens,
+        elapsed_secs = req.requested_at.elapsed().as_secs_f64(),
+        "reply ended by the server at a client stop string — cancelling its generation, \
+         releasing its KV reservation and slot"
+    );
+    metrics.record_request_tokens(Modality::Text, req.prompt_tokens, reasoning.tokens);
+    if let Some(prefill) = req.prefill {
+        metrics.record_prefill(Modality::Text, req.prompt_tokens, prefill);
+    }
+    metrics.record_duration(Modality::Text, req.requested_at.elapsed().as_secs_f64());
+}
+
 /// Run one model step and fan the produced tokens out to their requests.
 ///
 /// Two cleanups happen after the step (collected during it to avoid borrowing
@@ -1357,9 +1389,7 @@ fn finish_usage(req: &ActiveRequest, id: u64, metrics: &HotMetrics) -> bool {
 /// Metric work here is restricted to cached-handle atomics (`metrics`) plus a
 /// per-request bool flip; `Instant::now()` is called at most once per step
 /// (throughput) and once per request (first token / finish), never per token.
-// `tokens_this_step` is bounded by the batch's per-step output (a few hundred
-// at most), so the u64→f64 cast for the throughput sample cannot lose precision.
-#[allow(clippy::cast_precision_loss)]
+/// r092-rcA O1: requests whose client is already gone are cancelled first, before the step.
 fn step_and_route<E: CbEngineOps>(
     engine: &mut E,
     routes: &mut HashMap<u64, ActiveRequest>,
@@ -1368,6 +1398,10 @@ fn step_and_route<E: CbEngineOps>(
     step_slot: &crate::ffi_watch::StepSlot<'_>,
     liveness: &crate::stall_watch::EngineLiveness,
 ) {
+    // r092-rcA O1: a client that went away while its request produced no output (a long chunked
+    // prefill, a queued sequence) is otherwise seen only when a step yields text for it; until
+    // then its slot and KV stay held. Cancel those before the step, so no step is spent on them.
+    let swept = drop_closed_routes(engine, routes, metrics);
     let mut finished: Vec<u64> = Vec::new();
     let mut disconnected: Vec<u64> = Vec::new();
     // Aggregate output of this single step, for the throughput sample.
@@ -1387,8 +1421,9 @@ fn step_and_route<E: CbEngineOps>(
         // multi-tenant congestion (>1 — expected to clear on its own) apart
         // from a single conversation alone hitting the real ceiling (<=1 —
         // nothing else could have crowded it out) — see
-        // `model_manager::POOL_EXHAUSTED_MARKER`'s doc comment.
-        let active_requests = routes.len();
+        // `model_manager::POOL_EXHAUSTED_MARKER`'s doc comment. r092-rcA R5: the routes swept
+        // just before this step count too — their sequences held KV until this step.
+        let active_requests = routes.len() + swept;
         if let Some(req) = routes.get_mut(&id) {
             // 0.9.1: a request its thinking budget stopped earlier in this step already has its
             // terminal events; the pipeline is cancelled after the step (`disconnected`).
@@ -1491,12 +1526,7 @@ fn step_and_route<E: CbEngineOps>(
 
     // Throughput sample: this step's aggregate tokens over its wall-time,
     // folded into the EMA gauge. One Instant read per step, off the token loop.
-    let dt = step_start.elapsed().as_secs_f64();
-    if tokens_this_step > 0 && dt > 0.0 {
-        let inst_tps = tokens_this_step as f64 / dt;
-        *tps_ema = fold_ema(*tps_ema, inst_tps);
-        metrics.set_tokens_per_second(*tps_ema);
-    }
+    sample_step_throughput(metrics, tps_ema, tokens_this_step, step_start.elapsed());
 
     // Remove finished routes. Their permits were already released in the
     // callback, just before each terminal event (C29).
@@ -1529,10 +1559,87 @@ fn step_and_route<E: CbEngineOps>(
     route_out_panicked(routes, &panicked);
 
     // Cancel any requests whose client vanished mid-stream.
-    for id in disconnected {
+    cancel_routes(engine, routes, disconnected, metrics);
+}
+
+/// Cancel `ids` in the pipeline and remove their routes (dropping each `ActiveRequest` releases
+/// its permit). r092-rp item 2: a route whose reply the server ended at a stop (not a budget
+/// stop, which already went through the finished tail) is counted as finished.
+fn cancel_routes<E: CbEngineOps>(
+    engine: &mut E,
+    routes: &mut HashMap<u64, ActiveRequest>,
+    ids: Vec<u64>,
+    metrics: &HotMetrics,
+) {
+    for id in ids {
         engine.drop_request(id);
-        routes.remove(&id); // drops ActiveRequest → permit released
+        if let Some(req) = routes.remove(&id) {
+            let budget_stopped = req
+                .budget
+                .as_ref()
+                .is_some_and(crate::thinking_budget::BudgetTracker::stopped);
+            if req.token_tx.ended_by_server() && !budget_stopped {
+                record_server_ended(&req, id, metrics);
+            }
+        }
     }
+}
+
+/// Fold one step's throughput (`tokens` over `elapsed`) into the EMA gauge; a step with no
+/// tokens or no measurable time leaves it as it was.
+// `tokens` is bounded by the batch's per-step output (a few hundred at most), so the u64→f64
+// cast cannot lose precision.
+#[allow(clippy::cast_precision_loss)]
+fn sample_step_throughput(
+    metrics: &HotMetrics,
+    tps_ema: &mut f64,
+    tokens: u64,
+    elapsed: std::time::Duration,
+) {
+    let dt = elapsed.as_secs_f64();
+    if tokens > 0 && dt > 0.0 {
+        *tps_ema = fold_ema(*tps_ema, tokens as f64 / dt);
+        metrics.set_tokens_per_second(*tps_ema);
+    }
+}
+
+/// Cancel, in the pipeline, every request whose client has gone (its token receiver is closed),
+/// and remove its route — dropping the `ActiveRequest` releases its slot permit and KV
+/// reservation, as the after-step disconnect path does (r092-rcA O1). One `is_closed` check per
+/// route per step: no allocation unless a client is gone. Returns how many routes it removed.
+/// A route whose reply the server ended at a client stop string is logged at DEBUG and counted
+/// as finished instead ([`record_server_ended`], r092-rp item 2).
+fn drop_closed_routes<E: CbEngineOps>(
+    engine: &mut E,
+    routes: &mut HashMap<u64, ActiveRequest>,
+    metrics: &HotMetrics,
+) -> usize {
+    if !routes.values().any(|r| r.token_tx.is_closed()) {
+        return 0;
+    }
+    let gone: Vec<u64> = routes
+        .iter()
+        .filter(|(_, r)| r.token_tx.is_closed())
+        .map(|(id, _)| *id)
+        .collect();
+    let swept = gone.len();
+    for id in gone {
+        if let Some(req) = routes.remove(&id) {
+            if req.token_tx.ended_by_server() {
+                record_server_ended(&req, id, metrics);
+            } else {
+                tracing::info!(
+                    request_id = id,
+                    prompt_tokens = req.prompt_tokens,
+                    first_token_seen = req.first_token_seen,
+                    elapsed_secs = req.requested_at.elapsed().as_secs_f64(),
+                    "client disconnected before its next output — releasing its KV reservation and slot"
+                );
+            }
+            engine.drop_request(id);
+        }
+    }
+    swept
 }
 
 /// Remove the routes of requests whose token callback panicked and surface a
@@ -2371,6 +2478,17 @@ mod tests {
         other_count: usize,
         generated: (usize, usize),
     ) -> String {
+        run_pool_exhausted_step_full(prompt_tokens, other_count, generated, false)
+    }
+
+    /// [`run_pool_exhausted_step_with`]; with `siblings_gone`, the siblings' clients have
+    /// disconnected before the step (their routes are swept at its start, r092-rcA R5).
+    fn run_pool_exhausted_step_full(
+        prompt_tokens: usize,
+        other_count: usize,
+        generated: (usize, usize),
+        siblings_gone: bool,
+    ) -> String {
         use crate::streaming::stream_channel;
 
         let sem = Arc::new(Semaphore::new(other_count + 1));
@@ -2394,8 +2512,12 @@ mod tests {
                 prefill: None,
             },
         );
+        // The siblings' clients stay connected for the step (r092-rcA O1: a closed receiver is
+        // dropped before the step and would no longer count in `active_requests`).
+        let mut other_rxs = Vec::with_capacity(other_count);
         for i in 0..other_count {
-            let (other_tx, _other_rx) = stream_channel();
+            let (other_tx, other_rx) = stream_channel();
+            other_rxs.push(other_rx);
             routes.insert(
                 1000 + i as u64,
                 ActiveRequest {
@@ -2414,6 +2536,9 @@ mod tests {
                     prefill: None,
                 },
             );
+        }
+        if siblings_gone {
+            other_rxs.clear();
         }
 
         let mut engine = PoolExhaustedFakeEngine {
@@ -2434,6 +2559,7 @@ mod tests {
             &slot,
             &crate::stall_watch::EngineLiveness::new(),
         );
+        drop(other_rxs);
 
         loop {
             match rx.try_recv().unwrap() {
@@ -2623,6 +2749,18 @@ mod tests {
         );
     }
 
+    /// r092-rcA R5: siblings whose clients left just before the step are swept at its start,
+    /// but they were in the pool when it filled — a failure among them is still congestion,
+    /// not a request alone at the ceiling, so they count in `active_requests`.
+    #[test]
+    fn pool_exhausted_active_requests_counts_routes_swept_this_step() {
+        let msg = run_pool_exhausted_step_full(12_000, 3, (0, 0), true);
+        assert!(
+            msg.contains("active_requests=4"),
+            "the 3 swept siblings must still count: {msg}"
+        );
+    }
+
     /// T1.3: when the whole batch is failed at once (engine-loop exit or step
     /// failure), every live route gets a terminal `Error` + `Done(Stop)` pair,
     /// the route table empties, and all capacity permits are released —
@@ -2807,7 +2945,7 @@ mod active_contract_tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<EngineCommand>(8);
         let h = EngineHandle::from_sender(tx);
         let submit = |h: &EngineHandle| {
-            let (token_tx, _token_rx) = tokio::sync::mpsc::channel(8);
+            let (token_tx, _token_rx) = crate::streaming::stream_channel();
             let h = h.clone();
             async move {
                 h.add_request(
@@ -3719,6 +3857,356 @@ mod active_contract_tests {
         assert_eq!(
             sample(&r, "rustedvino_ttft_seconds_count", "scripted"),
             Some(1.0)
+        );
+    }
+
+    // ---- r092-rp item 2: a reply the server ended at a client stop string ----
+
+    /// A log sink for one test (`tracing` fmt writer into a shared buffer).
+    #[derive(Clone, Default)]
+    struct RpLog(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for RpLog {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl RpLog {
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + use<> {
+            let sink = self.clone();
+            tracing_subscriber::fmt()
+                .with_writer(move || sink.clone())
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .finish()
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// Request 7 (300 prompt tokens, `THINKING` script) gets its first token, then the handler
+    /// lets go of the receiver — marked as a server-side end (`server`) or plainly dropped (a
+    /// client disconnect) — and the engine steps until the route is gone (the pre-step sweep
+    /// sees it). Returns the `/metrics` text, the log and the dropped ids.
+    fn rp_run_released(server: bool) -> (String, String, Vec<u64>) {
+        use crate::streaming::stream_channel;
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let log = RpLog::default();
+        let (tx, mut rx) = stream_channel();
+        let mut dropped = Vec::new();
+        tracing::subscriber::with_default(log.subscriber(), || {
+            metrics::with_local_recorder(&recorder, || {
+                let metrics = HotMetrics::new(ModelKind::TextGen, "scripted", "GPU.0");
+                let mut engine = ScriptedEngine {
+                    script: THINKING.iter().copied().collect(),
+                    first_step_delay: Duration::ZERO,
+                    stepped: false,
+                    dropped: Vec::new(),
+                };
+                let mut routes: HashMap<u64, ActiveRequest> = HashMap::new();
+                let sem = Arc::new(Semaphore::new(1));
+                handle_command(
+                    EngineCommand::AddRequest {
+                        id: 7,
+                        prompt: String::new(),
+                        prompt_ids: Some(vec![1; 300]),
+                        gen_params: GenParams {
+                            reasoning: crate::prompt_builder::ReasoningSplit::new(
+                                Some(crate::model_manager::ReasoningParser::Qwen3),
+                                false,
+                            ),
+                            ..GenParams::default()
+                        },
+                        token_tx: tx,
+                        requested_at: Instant::now(),
+                        permit: Arc::clone(&sem).try_acquire_owned().unwrap(),
+                    },
+                    &mut engine,
+                    &mut routes,
+                    &metrics,
+                );
+                let slot =
+                    crate::ffi_watch::global().register_step_slot("scripted", None, Duration::ZERO);
+                let liveness = crate::stall_watch::EngineLiveness::new();
+                let mut tps = 0.0;
+                step_and_route(
+                    &mut engine,
+                    &mut routes,
+                    &metrics,
+                    &mut tps,
+                    &slot,
+                    &liveness,
+                );
+                assert!(matches!(rx.try_recv(), Ok(StreamEvent::PromptTokens(300))));
+                assert!(matches!(rx.try_recv(), Ok(StreamEvent::Token(..))));
+                if server {
+                    rx.end_by_server();
+                } else {
+                    drop(rx);
+                }
+                let mut steps = 0;
+                while !routes.is_empty() {
+                    step_and_route(
+                        &mut engine,
+                        &mut routes,
+                        &metrics,
+                        &mut tps,
+                        &slot,
+                        &liveness,
+                    );
+                    steps += 1;
+                    assert!(steps < 10, "the released route must be dropped");
+                }
+                assert!(!engine.script.is_empty(), "dropped before its end");
+                dropped = std::mem::take(&mut engine.dropped);
+            });
+        });
+        (handle.render(), log.text(), dropped)
+    }
+
+    /// The pre-step sweep: a server-ended reply is cancelled like a disconnect, but it is a
+    /// finished request (prompt / reasoning / prefill / duration recorded) and logs one DEBUG
+    /// line, no "client disconnected" INFO; a real disconnect is unchanged (nothing recorded,
+    /// the INFO line).
+    #[test]
+    fn rp_a_server_ended_reply_is_counted_and_not_logged_as_a_disconnect() {
+        let (r, log, dropped) = rp_run_released(true);
+        assert_eq!(dropped, vec![7], "cancelled in the pipeline");
+        assert_eq!(
+            sample(&r, "rustedvino_prompt_tokens_total", "scripted"),
+            Some(300.0)
+        );
+        assert_eq!(
+            sample(&r, "rustedvino_reasoning_tokens_total", "scripted"),
+            Some(1.0),
+            "the reasoning tokens seen up to the cancel (`<think>`)"
+        );
+        assert_eq!(
+            sample(&r, "rustedvino_prefill_tokens_per_second_count", "scripted"),
+            Some(1.0)
+        );
+        assert_eq!(
+            sample(&r, "rustedvino_request_duration_seconds_count", "scripted"),
+            Some(1.0)
+        );
+        assert!(!log.contains("client disconnected"), "{log}");
+        assert_eq!(log.matches("reply ended by the server").count(), 1, "{log}");
+        assert!(log.contains("DEBUG"), "{log}");
+
+        let (r, log, dropped) = rp_run_released(false);
+        assert_eq!(dropped, vec![7]);
+        assert_eq!(
+            sample(&r, "rustedvino_prompt_tokens_total", "scripted"),
+            Some(0.0)
+        );
+        assert_eq!(
+            sample(&r, "rustedvino_request_duration_seconds_count", "scripted"),
+            Some(0.0)
+        );
+        assert!(
+            log.contains("client disconnected before its next output"),
+            "{log}"
+        );
+        assert!(!log.contains("reply ended by the server"), "{log}");
+    }
+
+    /// The mid-step path: a token for a server-ended reply finds the channel closed —
+    /// `deliver_or_drop` flags the route without the disconnect INFO, and its cancel records
+    /// it as finished once.
+    #[test]
+    fn rp_a_server_ended_reply_found_mid_step_is_counted_once() {
+        use crate::streaming::stream_channel;
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let log = RpLog::default();
+        tracing::subscriber::with_default(log.subscriber(), || {
+            metrics::with_local_recorder(&recorder, || {
+                let metrics = HotMetrics::new(ModelKind::TextGen, "scripted", "GPU.0");
+                let mut engine = ScriptedEngine {
+                    script: std::collections::VecDeque::new(),
+                    first_step_delay: Duration::ZERO,
+                    stepped: false,
+                    dropped: Vec::new(),
+                };
+                let mut routes: HashMap<u64, ActiveRequest> = HashMap::new();
+                let sem = Arc::new(Semaphore::new(1));
+                let (tx, rx) = stream_channel();
+                handle_command(
+                    EngineCommand::AddRequest {
+                        id: 7,
+                        prompt: String::new(),
+                        prompt_ids: Some(vec![1; 40]),
+                        gen_params: GenParams::default(),
+                        token_tx: tx,
+                        requested_at: Instant::now(),
+                        permit: Arc::clone(&sem).try_acquire_owned().unwrap(),
+                    },
+                    &mut engine,
+                    &mut routes,
+                    &metrics,
+                );
+                rx.end_by_server();
+                let gone = deliver_or_drop(&routes[&7], 7, StreamEvent::Token("x".to_owned(), 1));
+                assert!(gone, "a closed channel routes the request out");
+                cancel_routes(&mut engine, &mut routes, vec![7, 7], &metrics);
+                assert!(routes.is_empty());
+                assert_eq!(engine.dropped, vec![7, 7]);
+            });
+        });
+        let r = handle.render();
+        assert_eq!(
+            sample(&r, "rustedvino_prompt_tokens_total", "scripted"),
+            Some(40.0),
+            "counted once although cancelled twice"
+        );
+        let log = log.text();
+        assert!(!log.contains("client disconnected"), "{log}");
+        assert_eq!(log.matches("reply ended by the server").count(), 1, "{log}");
+    }
+
+    // ---- r092-rcA O1: a client gone during prefill is dropped before the next step ----
+
+    /// What [`PrefillEngine`] saw, in order.
+    #[derive(Debug, PartialEq, Eq)]
+    enum PrefillCall {
+        Drop(u64),
+        Step,
+    }
+
+    /// Every live request gets one token per step — so a request still live when a step runs
+    /// is visible as a produced token.
+    #[derive(Default)]
+    struct PrefillEngine {
+        live: Vec<u64>,
+        calls: Vec<PrefillCall>,
+        produced: Vec<u64>,
+    }
+
+    impl CbEngineOps for PrefillEngine {
+        fn add_request(&mut self, id: u64, _: &str, _: &GenParams) -> anyhow::Result<()> {
+            self.live.push(id);
+            Ok(())
+        }
+        fn add_request_ids(&mut self, id: u64, _: &[i64], _: &GenParams) -> anyhow::Result<()> {
+            self.live.push(id);
+            Ok(())
+        }
+        fn drop_request(&mut self, id: u64) {
+            self.calls.push(PrefillCall::Drop(id));
+            self.live.retain(|&l| l != id);
+        }
+        fn has_unfinished(&self) -> bool {
+            !self.live.is_empty()
+        }
+        fn cache_usage_pct(&self) -> Option<f64> {
+            Some(0.0)
+        }
+        fn step(
+            &mut self,
+            mut on_token: impl FnMut(u64, &str, usize, Option<FinishReason>, bool),
+        ) -> anyhow::Result<Vec<u64>> {
+            self.calls.push(PrefillCall::Step);
+            for &id in &self.live {
+                self.produced.push(id);
+                on_token(id, "x", 1, None, false);
+            }
+            Ok(Vec::new())
+        }
+        fn count_tokens(&self, _: &str) -> anyhow::Result<usize> {
+            Ok(0)
+        }
+        fn encode(&self, _: &str) -> anyhow::Result<Vec<i64>> {
+            Ok(vec![])
+        }
+        fn decode(&self, _: &[i64]) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    /// A request whose client closed its stream before producing anything (a long prefill) is
+    /// cancelled in the pipeline before the next step runs — no token is produced for it — and
+    /// its slot permit is released; a request whose client is still there keeps running.
+    #[test]
+    fn a_client_gone_during_prefill_is_dropped_before_the_step() {
+        use crate::streaming::stream_channel;
+        let metrics = HotMetrics::new(ModelKind::TextGen, "prefill", "GPU.0");
+        let mut engine = PrefillEngine::default();
+        let mut routes: HashMap<u64, ActiveRequest> = HashMap::new();
+        let sem = Arc::new(Semaphore::new(2));
+        let (gone_tx, gone_rx) = stream_channel();
+        let (live_tx, mut live_rx) = stream_channel();
+        for (id, tx) in [(7, gone_tx), (8, live_tx)] {
+            handle_command(
+                EngineCommand::AddRequest {
+                    id,
+                    prompt: String::new(),
+                    prompt_ids: Some(vec![1; 4096]),
+                    gen_params: GenParams::default(),
+                    token_tx: tx,
+                    requested_at: Instant::now(),
+                    permit: Arc::clone(&sem).try_acquire_owned().unwrap(),
+                },
+                &mut engine,
+                &mut routes,
+                &metrics,
+            );
+        }
+        assert_eq!(sem.available_permits(), 0);
+        // The client of 7 goes away during its prefill, before any output.
+        drop(gone_rx);
+        let slot = crate::ffi_watch::global().register_step_slot("prefill", None, Duration::ZERO);
+        let liveness = crate::stall_watch::EngineLiveness::new();
+        let mut tps = 0.0;
+        step_and_route(
+            &mut engine,
+            &mut routes,
+            &metrics,
+            &mut tps,
+            &slot,
+            &liveness,
+        );
+        assert_eq!(
+            engine.calls,
+            vec![PrefillCall::Drop(7), PrefillCall::Step],
+            "cancelled before the step, once"
+        );
+        assert_eq!(
+            engine.produced,
+            vec![8],
+            "no token produced for the gone client"
+        );
+        assert!(!routes.contains_key(&7) && routes.contains_key(&8));
+        assert_eq!(sem.available_permits(), 1, "its slot is released");
+        assert!(matches!(
+            live_rx.try_recv(),
+            Ok(StreamEvent::PromptTokens(4096))
+        ));
+        assert!(matches!(live_rx.try_recv(), Ok(StreamEvent::Token(..))));
+        // A later step does not drop it again.
+        step_and_route(
+            &mut engine,
+            &mut routes,
+            &metrics,
+            &mut tps,
+            &slot,
+            &liveness,
+        );
+        assert_eq!(
+            engine
+                .calls
+                .iter()
+                .filter(|c| **c == PrefillCall::Drop(7))
+                .count(),
+            1
         );
     }
 }

@@ -1941,6 +1941,677 @@ const NOT_LOADED_GPU1: &str =
 const NOT_LOADED_GPU: &str =
     r#"{"models":[{"id":"m1","state":"not_loaded","device":"GPU","kind":"text_gen"}]}"#;
 
+/// `rv <verb>` with no built-in verb runs `rv-<verb>` from PATH with the remaining args and
+/// passes its exit code through; no helper is clap's unknown-subcommand error (exit 2); one that cannot start is 127.
+#[cfg(unix)]
+#[test]
+fn an_unknown_verb_runs_its_helper_and_a_missing_one_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().expect("tempdir");
+    let helper = d.path().join("rv-zzdispatchtest");
+    std::fs::write(&helper, "#!/bin/sh\necho \"helper got: $*\"\nexit 42\n").expect("write helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::join_paths(std::iter::once(d.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .expect("PATH");
+    let run = |args: &[&str]| {
+        output_retrying_busy(
+            Command::new(env!("CARGO_BIN_EXE_rv"))
+                .args(args)
+                .env("PATH", &path)
+                .stdin(Stdio::null()),
+        )
+    };
+    let o = run(&["zzdispatchtest", "a b", "--flag", "x"]);
+    assert_eq!(o.status.code(), Some(42));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "helper got: a b --flag x\n"
+    );
+    // No helper: clap's own unknown-subcommand error, suggestion included, exit 2.
+    let o = run(&["zznosuchhelper", "x"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("unrecognized subcommand 'zznosuchhelper'"),
+        "{err}"
+    );
+    let o = run(&["stauts"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("similar subcommand exists: 'status'"), "{err}");
+    // `resolve` is a listed verb (P45), so a typo of it gets the tip too.
+    let o = run(&["resolv"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("similar subcommand exists: 'resolve'"),
+        "{err}"
+    );
+    // A helper that exists but cannot start (no interpreter): 127, saying why.
+    let broken = d.path().join("rv-zzbroken");
+    std::fs::write(&broken, "#!/nonexistent/interpreter\n").expect("write");
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let o = run(&["zzbroken"]);
+    assert_eq!(o.status.code(), Some(127));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("could not start"), "{err}");
+    // Not executable: not a helper at all.
+    let plain = d.path().join("rv-zzplain");
+    std::fs::write(&plain, "#!/bin/sh\nexit 0\n").expect("write");
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    assert_eq!(run(&["zzplain"]).status.code(), Some(2));
+}
+
+/// `rv list` marks folders rv-pull started but did not finish (`.rv-pull.json` with
+/// `complete: false`); `--json` adds `on_disk_incomplete` and keeps `on_disk` as it was.
+#[test]
+fn list_marks_half_pulled_folders_in_text_and_json() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let models = d.path().join("models");
+    for (name, manifest) in [
+        ("half", Some(r#"{"repo":"o/half","complete":false}"#)),
+        ("done", Some(r#"{"repo":"o/done","complete":true}"#)),
+        ("hand", None),
+        ("reghalf", Some(r#"{"repo":"o/reghalf","complete":false}"#)),
+    ] {
+        std::fs::create_dir_all(models.join(name)).expect("mkdir");
+        if let Some(m) = manifest {
+            std::fs::write(models.join(name).join(".rv-pull.json"), m).expect("manifest");
+        }
+    }
+    let s = serve(vec![(
+        "GET /v1/admin/models",
+        200,
+        r#"{"models":[{"id":"done","state":"ready","device":"GPU","kind":"text_gen"},
+            {"id":"reghalf","state":"not_loaded","device":"GPU","kind":"text_gen"}]}"#,
+    )]);
+    let run = |keys: &str, args: &[&str]| {
+        let cfg = d.path().join("c.config.json");
+        std::fs::write(
+            &cfg,
+            serde_json::json!({"port": s.port, "models_dir": models}).to_string(),
+        )
+        .expect("cfg");
+        std::fs::write(d.path().join("c.keys.json"), keys).expect("keys");
+        let o = Command::new(env!("CARGO_BIN_EXE_rv"))
+            .args(args)
+            .env("RUSTEDVINO_CONFIG", &cfg)
+            .env_remove("RV_ADMIN_KEY")
+            .env_remove("RV_PORT")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run rv");
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let with_key = r#"{"api_keys": [], "admin_api_keys": ["adm"]}"#;
+    let no_key = r#"{"api_keys": ["k"], "admin_api_keys": []}"#;
+    for keys in [with_key, no_key] {
+        let out = run(keys, &["list"]);
+        let line = |n: &str| {
+            out.lines()
+                .find(|l| l.trim_start().starts_with(n))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(
+            line("half").trim(),
+            "half  incomplete — rerun `rv pull o/half`",
+            "{out}"
+        );
+        assert_eq!(line("hand").trim(), "hand", "{out}");
+        assert!(!out.contains("o/done"), "{out}");
+        // Registered (with the key: a table row) or not, a half-pulled folder is marked.
+        assert!(
+            line("reghalf").ends_with("incomplete — rerun `rv pull o/reghalf`"),
+            "{out}"
+        );
+        if keys == with_key {
+            assert!(
+                line("reghalf").contains("not_loaded"),
+                "a registered row: {out}"
+            );
+        }
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&run(with_key, &["list", "--json"])).expect("json");
+    assert_eq!(
+        v["on_disk"],
+        serde_json::json!(["done", "half", "hand", "reghalf"])
+    );
+    assert_eq!(
+        v["on_disk_incomplete"],
+        serde_json::json!(["half", "reghalf"])
+    );
+    assert_eq!(v["registered"][0]["id"], "done");
+}
+
+/// rv-pull is a beta helper outside the bundle: without it, `rv pull` (a built-in verb, so
+/// not clap's unknown-verb error) says so in one sentence and exits 127; the help says "beta".
+#[cfg(unix)]
+#[test]
+fn pull_without_the_beta_helper_says_where_it_comes_from_and_exits_127() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let bin = d.path().join("bin");
+    let empty = d.path().join("empty");
+    std::fs::create_dir(&bin).expect("bin");
+    std::fs::create_dir(&empty).expect("empty");
+    std::fs::copy(env!("CARGO_BIN_EXE_rv"), bin.join("rv")).expect("copy rv");
+    let run = |args: &[&str]| {
+        output_retrying_busy(
+            Command::new(bin.join("rv"))
+                .args(args)
+                .env("PATH", &empty)
+                .env("RUSTEDVINO_CONFIG", d.path().join("none.json"))
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::null()),
+        )
+    };
+    for args in [&["pull", "qwen3-0.6b"][..], &["pull", "--list"]] {
+        let o = run(args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(127), "{args:?}: {err}");
+        assert_eq!(err.lines().count(), 1, "one sentence: {err}");
+        assert_eq!(
+            err.trim(),
+            "error: `rv pull` needs the rv-pull beta helper next to rv or on PATH; it ships in \
+             the Linux bundle"
+        );
+    }
+    let o = run(&["pull", "--help"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Beta: "));
+    let o = run(&["--help"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("(beta) download a model"));
+}
+
+// ---- rv pull: the rv side of the rv ↔ rv-pull contract, against a scripted fake helper ----
+
+/// Runs a copy of `rv` that sits next to a fake `rv-pull` (so the fake wins over any real one).
+/// The fake answers `--resolve` with folder `r-int4` (plus a `revision`, and the `add_args` of
+/// an older helper, which rv must ignore), logs its download invocation, creates the
+/// destination with one small file (so `rv add` can estimate its size) and exits `fake_exit`.
+#[cfg(unix)]
+fn rv_pull(
+    port: u16,
+    fake_exit: i32,
+    args: &[&str],
+) -> (Run, String, std::path::PathBuf, tempfile::TempDir) {
+    let (mut c, log, models, guard) = rv_pull_cmd(
+        port,
+        &format!(
+            "mkdir -p \"$3\" && printf '{{}}' > \"$3/config.json\"\n\
+             [ {fake_exit} = 7 ] && echo 'interrupted: 1 of 2 MiB is on disk' >&2 && \
+             echo \"rerun \\`$RV_PULL_RERUN\\` to continue where it stopped\" >&2\n\
+             [ {fake_exit} = 137 ] && kill -9 $$\n\
+             exit {fake_exit}\n"
+        ),
+        args,
+    );
+    let o = output_retrying_busy(&mut c);
+    let run = Run {
+        code: o.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&o.stdout).into_owned(),
+        err: String::from_utf8_lossy(&o.stderr).into_owned(),
+    };
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    (run, logged, models, guard)
+}
+
+/// The `rv` command next to a fake `rv-pull` whose download step runs `body` (after logging
+/// `args: … rerun=<RV_PULL_RERUN>` and its pid as `pid=<n>` to the returned log path).
+#[cfg(unix)]
+fn rv_pull_cmd(
+    port: u16,
+    body: &str,
+    args: &[&str],
+) -> (
+    Command,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let guard = tempfile::tempdir().expect("tempdir");
+    let d = guard.path().to_path_buf();
+    let bin = d.join("bin");
+    std::fs::create_dir(&bin).expect("bin dir");
+    std::fs::copy(env!("CARGO_BIN_EXE_rv"), bin.join("rv")).expect("copy rv");
+    let log = d.join("helper.log");
+    let helper = bin.join("rv-pull");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = --resolve ]; then\n\
+             echo \"resolve: $* rerun=$RV_PULL_RERUN\" >> '{}.calls'\n\
+             echo '{{\"name\":\"'\"$2\"'\",\"repo\":\"o/r\",\"folder\":\"r-int4\",\"curated\":true,\"revision\":\"0123456789abcdef0123456789abcdef01234567\",\"add_args\":[\"--vram-gb\",\"1\"]}}'\n\
+             exit 0\nfi\n\
+             if [ \"$1\" = --list ]; then echo \"list: $*\" >> '{}.calls'; echo 'catalog listing'; exit 0; fi\n\
+             LOG='{}'\n\
+             echo \"args: $* rerun=$RV_PULL_RERUN\" >> \"$LOG\"\n\
+             {body}",
+            log.display(),
+            log.display(),
+            log.display()
+        ),
+    )
+    .expect("helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let models = d.join("models");
+    std::fs::create_dir(&models).expect("models");
+    let cfg = d.join("c.config.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({"port": port, "models_dir": models}).to_string(),
+    )
+    .expect("cfg");
+    std::fs::write(
+        d.join("c.keys.json"),
+        r#"{"api_keys": [], "admin_api_keys": ["adm"]}"#,
+    )
+    .expect("keys");
+    let mut c = Command::new(bin.join("rv"));
+    c.args(args)
+        .env("RUSTEDVINO_CONFIG", &cfg)
+        .env_remove("RV_ADMIN_KEY")
+        .env_remove("RV_PORT")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null());
+    (c, log, models, guard)
+}
+
+#[cfg(unix)]
+#[test]
+fn pull_runs_the_helper_into_models_dir_and_passes_resumable_failures_through_with_the_rerun_line()
+{
+    let s = serve(vec![]);
+    let (r, log, models, _d) = rv_pull(s.port, 7, &["pull", "qwen3-0.6b", "--revision", "v1"]);
+    assert_eq!(r.code, 7, "{}", r.err);
+    assert_eq!(
+        log.trim(),
+        format!(
+            "args: qwen3-0.6b --dest {} --revision v1 rerun=rv pull qwen3-0.6b --revision v1",
+            models.join("r-int4").display()
+        )
+    );
+    assert!(r.err.contains("interrupted: 1 of 2 MiB"), "{}", r.err);
+    assert!(
+        r.err
+            .contains("rerun `rv pull qwen3-0.6b --revision v1` to continue where it stopped"),
+        "{}",
+        r.err
+    );
+    assert_eq!(
+        r.err.matches("rerun").count(),
+        1,
+        "rv-pull's line only: {}",
+        r.err
+    );
+    // Killed by a signal (OOM killer, kill -9): no message of its own, so rv says it, and the
+    // .part files are resumable.
+    let (r, _, _, _d) = rv_pull(s.port, 137, &["pull", "qwen3-0.6b"]);
+    assert_eq!(r.code, 137);
+    assert!(r.err.contains("rv-pull was killed (signal 9)"), "{}", r.err);
+    assert!(r.err.contains("rerun `rv pull qwen3-0.6b`"), "{}", r.err);
+    // A non-resumable failure (not found) gets no rerun line.
+    let (r, _, _, _d) = rv_pull(s.port, 3, &["pull", "nope"]);
+    assert_eq!(r.code, 3);
+    assert!(!r.err.contains("rerun"), "{}", r.err);
+    assert!(
+        s.hits.lock().expect("lock").is_empty(),
+        "no server call on a failed pull"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn after_a_pull_rv_offers_add_prints_the_line_or_registers_with_yes() {
+    let s = serve(vec![
+        ("GET /health", 200, r#"{"status":"ok"}"#),
+        ("GET /v1/admin/models", 200, r#"{"models":[]}"#),
+        (
+            "POST /v1/admin/models/add",
+            200,
+            r#"{"message":"added and loaded"}"#,
+        ),
+    ]);
+    // Not a terminal and no --yes: the line, exit 0, nothing registered.
+    let (r, _, _, _d) = rv_pull(s.port, 0, &["pull", "qwen3-0.6b"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.contains("next: rv add r-int4   (or rerun with --yes"),
+        "an older helper's add_args are not appended: {}",
+        r.out
+    );
+    let (r, _, _, _d) = rv_pull(s.port, 0, &["pull", "qwen3-0.6b", "--no-add"]);
+    assert_eq!(r.code, 0);
+    assert!(
+        r.out.lines().any(|l| l == "next: rv add r-int4"),
+        "an older helper's add_args are not appended: {}",
+        r.out
+    );
+    assert!(bodies(&s, "POST /v1/admin/models/add").is_empty());
+    // --yes: registered through `rv add` itself, with no extra arguments.
+    let (r, _, _, _d) = rv_pull(s.port, 0, &["pull", "qwen3-0.6b", "--yes"]);
+    assert_eq!(r.code, 0, "{}\n{}", r.out, r.err);
+    let added = bodies(&s, "POST /v1/admin/models/add");
+    assert_eq!(added.len(), 1);
+    let v: serde_json::Value = serde_json::from_str(&added[0]).expect("json");
+    // Exactly `rv add r-int4 --yes`: the estimate of the 2-byte folder (0.0 GiB), nothing from
+    // the old helper's add_args (`--vram-gb 1`).
+    assert_eq!(
+        v,
+        serde_json::json!({"model_id": "r-int4", "vram_gb": 0.0}),
+        "{v}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pull_with_yes_and_no_server_downloads_and_says_how_to_register_later() {
+    let (r, _, _, _d) = rv_pull(1, 0, &["pull", "qwen3-0.6b", "--yes"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("is not answering"), "{}", r.out);
+    assert!(r.out.contains("rv add r-int4"), "{}", r.out);
+    assert!(!r.out.contains("--vram-gb"), "{}", r.out);
+}
+
+/// `Command::output`, retried while the kernel says "text file busy": a parallel test thread
+/// may be forking while this test still has the just-written executable open for writing, and
+/// the forked child holds that fd until its own `exec`. The race is in the test harness only.
+fn output_retrying_busy(c: &mut Command) -> std::process::Output {
+    for _ in 0..50 {
+        match c.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r.expect("run"),
+        }
+    }
+    panic!("executable stayed busy");
+}
+
+/// `spawn`, retried while the just-copied executable is still busy (another test's fork).
+fn spawn_retrying_busy(c: &mut Command) -> std::process::Child {
+    for _ in 0..50 {
+        match c.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r.expect("spawn"),
+        }
+    }
+    panic!("executable stayed busy");
+}
+
+#[cfg(unix)]
+#[test]
+fn rerunning_pull_after_the_model_was_added_ends_quietly_with_0() {
+    let s = serve(vec![
+        ("GET /health", 200, r#"{"status":"ok"}"#),
+        (
+            "GET /v1/admin/models",
+            200,
+            r#"{"models":[{"id":"r-int4","state":"ready","device":"GPU","kind":"text_gen","vram_gb":1.0}]}"#,
+        ),
+    ]);
+    let (r, _, _, _d) = rv_pull(s.port, 0, &["pull", "qwen3-0.6b", "--yes"]);
+    assert_eq!(r.code, 0, "{}\n{}", r.out, r.err);
+    assert!(
+        r.out.contains("'r-int4' is already registered"),
+        "{}",
+        r.out
+    );
+    assert!(bodies(&s, "POST /v1/admin/models/add").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn pull_list_forwards_to_the_helper_and_needs_no_name() {
+    let (mut c, _, _, _d) = rv_pull_cmd(1, "exit 9\n", &["pull", "--list"]);
+    let o = output_retrying_busy(&mut c);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "catalog listing");
+    let (mut c, _, _, _d) = rv_pull_cmd(1, "exit 9\n", &["pull"]);
+    assert_eq!(output_retrying_busy(&mut c).status.code(), Some(2));
+    // P44: --list takes no NAME.
+    let (mut c, _, _, _d) = rv_pull_cmd(1, "exit 9\n", &["pull", "--list", "qwen3-0.6b"]);
+    assert_eq!(output_retrying_busy(&mut c).status.code(), Some(2));
+    // P38: --json reaches the helper's --list (and only there).
+    let (mut c, log, _, _d) = rv_pull_cmd(1, "exit 9\n", &["pull", "--list", "--json"]);
+    assert_eq!(output_retrying_busy(&mut c).status.code(), Some(0));
+    let calls = std::fs::read_to_string(format!("{}.calls", log.display())).unwrap_or_default();
+    assert!(calls.contains("list: --list --json"), "{calls}");
+    let (mut c, log, _, _d) = rv_pull_cmd(1, "exit 9\n", &["pull", "--list"]);
+    assert_eq!(output_retrying_busy(&mut c).status.code(), Some(0));
+    let calls = std::fs::read_to_string(format!("{}.calls", log.display())).unwrap_or_default();
+    assert!(!calls.contains("--json"), "{calls}");
+}
+
+/// H-R4: the `--resolve` call carries `RV_PULL_RERUN`, so the helper's unknown-name hint names
+/// `rv pull --list`, not the helper's own command.
+#[cfg(unix)]
+#[test]
+fn pull_resolve_call_is_marked_as_under_rv() {
+    let s = serve(vec![]);
+    let (r, _, _, d) = rv_pull(s.port, 3, &["pull", "x", "--no-add"]);
+    assert_eq!(r.code, 3, "{}", r.err);
+    let calls = std::fs::read_to_string(d.path().join("helper.log.calls")).unwrap_or_default();
+    assert!(
+        calls.contains("resolve: --resolve x rerun=rv pull x --no-add"),
+        "{calls}"
+    );
+}
+
+/// `--force` reaches the download call; `--yes` (auto add) does not imply it.
+#[cfg(unix)]
+#[test]
+fn pull_passes_force_through_and_yes_does_not_imply_it() {
+    let s = serve(vec![]);
+    let (r, log, models, _d) = rv_pull(s.port, 3, &["pull", "x", "--force", "--no-add"]);
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert!(
+        log.starts_with(&format!(
+            "args: x --dest {} --force rerun=",
+            models.join("r-int4").display()
+        )),
+        "{log}"
+    );
+    let (r, log, _, _d) = rv_pull(s.port, 3, &["pull", "x", "--yes"]);
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert!(!log.contains("--force"), "{log}");
+}
+
+/// The command rv-pull names under rv in a pin refusal (`$RV_PULL_RERUN --revision main`),
+/// run as printed, reaches the helper as `q --dest <models_dir>/<folder> --revision main
+/// --catalog-file …`, and carries itself as the next rerun command.
+#[cfg(unix)]
+#[test]
+fn the_rv_pull_command_a_pin_refusal_names_reaches_the_helper_with_its_revision() {
+    let s = serve(vec![]);
+    // The fake refuses the bare pull like rv-pull does for a pin the Hub lacks (exit 3), and
+    // succeeds once --revision is given.
+    let (mut c, log, models, d) = rv_pull_cmd(
+        s.port,
+        "case \"$*\" in *--revision*) exit 0;; esac\n\
+         echo \"error: o/r: the catalog's curated commit 0123456 for q is not on huggingface.co \
+         — run \\`$RV_PULL_RERUN --revision main\\` to download the repo's current main instead \
+         (not the curated commit)\" >&2\n\
+         exit 3\n",
+        &["pull", "q", "--no-add"],
+    );
+    let cat = d.path().join("rv-pull-catalog.json");
+    std::fs::write(&cat, "{}").expect("catalog");
+    let o = output_retrying_busy(&mut c);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    let named = err
+        .split('`')
+        .nth(1)
+        .unwrap_or_else(|| panic!("no command named: {err}"));
+    assert_eq!(named, "rv pull q --no-add --revision main", "{err}");
+    let words: Vec<&str> = named.split(' ').collect();
+    assert_eq!(words[0], "rv");
+    let mut again = Command::new(d.path().join("bin").join("rv"));
+    again
+        .args(&words[1..])
+        .env("RUSTEDVINO_CONFIG", d.path().join("c.config.json"))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null());
+    let o = output_retrying_busy(&mut again);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let logged = std::fs::read_to_string(&log).expect("log");
+    let last = logged.lines().last().expect("a download call");
+    assert_eq!(
+        last,
+        format!(
+            "args: q --dest {} --revision main --catalog-file {} rerun=rv pull q --no-add \
+             --revision main",
+            models.join("r-int4").display(),
+            cat.display()
+        )
+    );
+}
+
+/// `rv-pull-catalog.json` next to the active config goes to every helper call as
+/// `--catalog-file`; without it, no such flag.
+#[cfg(unix)]
+#[test]
+fn pull_passes_the_catalog_file_next_to_the_config_to_every_helper_call() {
+    let s = serve(vec![]);
+    let (mut c, log, models, d) = rv_pull_cmd(s.port, "exit 0\n", &["pull", "x", "--no-add"]);
+    assert_eq!(output_retrying_busy(&mut c).status.code(), Some(0));
+    let calls = |log: &std::path::Path| {
+        std::fs::read_to_string(format!("{}.calls", log.display())).unwrap_or_default()
+            + &std::fs::read_to_string(log).unwrap_or_default()
+    };
+    assert!(!calls(&log).contains("--catalog-file"), "{}", calls(&log));
+    let cat = d.path().join("rv-pull-catalog.json");
+    std::fs::write(&cat, "{}").expect("catalog");
+    std::fs::remove_file(&log).expect("rm log");
+    std::fs::remove_file(format!("{}.calls", log.display())).expect("rm calls");
+    let mut c2 = Command::new(d.path().join("bin").join("rv"));
+    c2.args(["pull", "x", "--no-add"])
+        .env("RUSTEDVINO_CONFIG", d.path().join("c.config.json"))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null());
+    assert_eq!(output_retrying_busy(&mut c2).status.code(), Some(0));
+    let mut c3 = Command::new(d.path().join("bin").join("rv"));
+    c3.args(["pull", "--list"])
+        .env("RUSTEDVINO_CONFIG", d.path().join("c.config.json"))
+        .stdin(Stdio::null());
+    assert_eq!(output_retrying_busy(&mut c3).status.code(), Some(0));
+    let got = calls(&log);
+    let flag = format!("--catalog-file {}", cat.display());
+    assert!(
+        got.contains(&format!("resolve: --resolve x {flag}")),
+        "{got}"
+    );
+    assert!(got.contains(&format!("list: --list {flag}")), "{got}");
+    assert!(
+        got.contains(&format!(
+            "args: x --dest {} {flag} rerun=",
+            models.join("r-int4").display()
+        )),
+        "{got}"
+    );
+}
+
+/// Waits until the fake helper logged its pid; returns it.
+#[cfg(unix)]
+fn helper_pid(log: &std::path::Path, rv: &mut std::process::Child) -> i32 {
+    let t = std::time::Instant::now();
+    loop {
+        let s = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(p) = s.lines().find_map(|l| l.strip_prefix("pid=")) {
+            return p.trim().parse().expect("pid");
+        }
+        assert!(rv.try_wait().expect("try_wait").is_none(), "rv ended early");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "helper never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn signal(pid: i32, sig: &str) {
+    let st = Command::new("kill")
+        .args([&format!("-{sig}"), &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(st.success());
+}
+
+/// A fake download that stops cleanly (exit 7, rerun line) on SIGINT/SIGTERM/SIGHUP, logging
+/// which one arrived.
+#[cfg(unix)]
+const STOPPABLE: &str = r#"stop() {
+  echo "got=$1" >> "$LOG"
+  echo 'interrupted: 1 of 2 MiB is on disk' >&2
+  echo "rerun \`$RV_PULL_RERUN\` to continue where it stopped" >&2
+  exit 7
+}
+trap 'stop INT' INT
+trap 'stop TERM' TERM
+trap 'stop HUP' HUP
+echo "pid=$$" >> "$LOG"
+while :; do sleep 0.05; done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn sigterm_or_sighup_to_rv_is_forwarded_so_the_helper_stops_cleanly() {
+    for sig in ["TERM", "HUP"] {
+        let (mut c, log, _, _d) = rv_pull_cmd(1, STOPPABLE, &["pull", "qwen3-0.6b"]);
+        let mut rv = spawn_retrying_busy(c.stderr(Stdio::piped()));
+        helper_pid(&log, &mut rv);
+        signal(i32::try_from(rv.id()).expect("pid"), sig);
+        let o = rv.wait_with_output().expect("wait");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(7), "{sig}: {err}");
+        let logged = std::fs::read_to_string(&log).expect("log");
+        assert!(logged.contains(&format!("got={sig}")), "{sig}: {logged}");
+        assert!(
+            err.contains("rerun `rv pull qwen3-0.6b` to continue where it stopped"),
+            "{sig}: {err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_reaches_only_the_helper_and_rv_reports_its_exit() {
+    let (mut c, log, _, _d) = rv_pull_cmd(1, STOPPABLE, &["pull", "qwen3-0.6b"]);
+    let mut rv = spawn_retrying_busy(c.stderr(Stdio::piped()));
+    let child = helper_pid(&log, &mut rv);
+    // The terminal sends SIGINT to both: rv must survive its copy and not pass it on...
+    signal(i32::try_from(rv.id()).expect("pid"), "INT");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        rv.try_wait().expect("try_wait").is_none(),
+        "rv died on SIGINT"
+    );
+    assert!(!std::fs::read_to_string(&log).expect("log").contains("got="));
+    // ...and the helper's copy stops the download; rv passes its exit code on.
+    signal(child, "INT");
+    let o = rv.wait_with_output().expect("wait");
+    assert_eq!(o.status.code(), Some(7));
+    assert!(
+        std::fs::read_to_string(&log)
+            .expect("log")
+            .contains("got=INT")
+    );
+}
+
 // ---- round RVS: model tables by kind, then id; `--json` keeps the server's order ----
 
 /// Every kind, an unknown (`custom`) and a missing one, in a shuffled (server hash-map) order;

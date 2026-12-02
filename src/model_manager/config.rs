@@ -173,7 +173,9 @@ pub struct Config {
 
     /// Most images one request may carry: `image_url` parts of the last chat message to a
     /// vision model, or the image and mask of `/v1/images/edits` (0.9.1 S5, outside review
-    /// I-02). Over it is a `400 too_many_images`. Default 16. At least 1. Restart-only.
+    /// I-02). Over it is a `400 too_many_images`. Default 2 (16 before 0.9.2: on a 30 GB UMA
+    /// laptop 3 large images in one request got the server killed for lack of memory, 2 did not).
+    /// At least 1. Restart-only.
     #[serde(default = "default_max_images_per_request")]
     pub max_images_per_request: usize,
 
@@ -569,6 +571,17 @@ pub struct Config {
     /// [`Self::stream_first_token_timeout_secs`]. Default 120; `0` = off. Restart-only.
     #[serde(default = "default_stream_token_gap_timeout_secs")]
     pub stream_token_gap_timeout_secs: u64,
+
+    /// Special-token injection defence (0.9.2 W7): before a chat template renders, every
+    /// occurrence of the model's own special-token strings (`<|im_end|>`, `<|im_start|>`, …, read
+    /// from its `tokenizer.json` / `tokenizer_config.json`) in client-supplied text — message
+    /// content of every role, `name`, `tool_call_id`, history tool calls (names and arguments)
+    /// and the `tools` schemas — gets a U+2060 WORD JOINER after its first character, so it is
+    /// tokenized as text, not as the control token. Chat completions and realtime voice turns;
+    /// `/v1/completions` raw prompts are never touched. Default `true`; `false` = the pre-0.9.2
+    /// behaviour (client text can form control tokens). Restart-only.
+    #[serde(default = "default_true")]
+    pub neutralize_special_tokens: bool,
 
     /// IP address the HTTP server binds to. Default **`127.0.0.1`**
     /// (loopback — secure by default, T4.2). Set `"0.0.0.0"` for LAN/public
@@ -1442,6 +1455,15 @@ pub struct ModelPolicy {
     #[serde(default)]
     pub enable_prefix_caching: Option<bool>,
 
+    /// r092-sp: decode this model's output with special tokens kept, so reasoning / tool-call
+    /// markers that are special tokens (Bielik `<think>`, Mistral `[TOOL_CALLS]`) reach the
+    /// parsers; every other special token's text is removed. `"auto"` (the default) = on when
+    /// the model's token files mark a family marker as special
+    /// ([`crate::keep_specials::FAMILY_MARKERS`]); `true` / `false` force it. Any other value is a
+    /// registration error. Applies from the model's next load (text, vision and NPU engines).
+    #[serde(default)]
+    pub keep_special_tokens: crate::keep_specials::KeepSpecialTokens,
+
     /// Per-model KV-cache precision (`"auto"`, `"i8"`, `"u4"`, `"f16"`; `"u8"` is the deprecated
     /// alias of `"i8"`), overriding the global `kv_cache_precision` and, for a vision model, the
     /// rule. `None` (the default) lets the global key (text models) and the rule decide.
@@ -1491,6 +1513,7 @@ impl Default for ModelPolicy {
             eviction_grace_secs: None,
             load_timeout_secs: None,
             enable_prefix_caching: None,
+            keep_special_tokens: crate::keep_specials::KeepSpecialTokens::Auto,
             kv_cache_precision: None,
             sampling: None,
             thinking_budget_tokens: None,
@@ -2104,9 +2127,10 @@ pub(crate) fn default_max_audio_duration_secs() -> u64 {
     2 * 60 * 60
 }
 
-/// Default for [`Config::max_images_per_request`].
+/// Default for [`Config::max_images_per_request`]: 2 since 0.9.2 (was 16). The vision encoder's
+/// host memory grows with the images it is given and admission cannot see it (CONFIG.md).
 pub(crate) fn default_max_images_per_request() -> usize {
-    16
+    2
 }
 
 /// Default for [`Config::max_image_pixels_per_request`]: 64 MP.
@@ -2949,7 +2973,7 @@ define_globals_not_applied! {
         device_admission_queue_timeout_ms, embedding_device, default_embed_model,
         embedding_pooling, embedding_normalize, max_prompt_array, max_embedding_inputs,
         max_embedding_batch_tokens, max_tokens_cap, stream_first_token_timeout_secs,
-        stream_token_gap_timeout_secs, bind_addr, port, allow_insecure_public_bind, ov_cache_dir,
+        stream_token_gap_timeout_secs, neutralize_special_tokens, bind_addr, port, allow_insecure_public_bind, ov_cache_dir,
         ov_cache_max_gb, ov_cache_sweep_interval_secs, ov_cache_layout, kv_precision_pass,
         kv_gate_mode, kv_gate_exact_on_unknown_engine, kv_headroom_mode, kv_transient_factor,
         kv_headroom_margin_gib, kv_headroom_min_tokens, kv_headroom_inflight_tokens, kv_warmup,
@@ -3755,6 +3779,24 @@ mod tests {
         }
     }
 
+    /// W7: `neutralize_special_tokens` is on when absent, and `false` is accepted; a reload
+    /// that changes it reports it as not applied (restart-only).
+    #[test]
+    fn neutralize_special_tokens_defaults_on_and_is_restart_only() {
+        assert!(minimal("").neutralize_special_tokens);
+        let off = minimal(r#", "neutralize_special_tokens": false"#);
+        assert!(!off.neutralize_special_tokens);
+        assert!(off.validate().is_ok());
+        assert_eq!(
+            globals_not_applied(&minimal(""), &off),
+            ["neutralize_special_tokens"]
+        );
+        assert_eq!(
+            Config::default_template().unwrap()["neutralize_special_tokens"],
+            serde_json::json!(true)
+        );
+    }
+
     /// FM-4: every config the repo ships (`scripts/*.config.json`: the bundle's example and the
     /// fleet boxes') still loads and validates under the new interval rules.
     #[test]
@@ -4005,6 +4047,25 @@ mod tests {
                 assert!(e.to_string().contains("max_image_pixels"), "{e}");
             }
         }
+    }
+
+    /// 0.9.2 r092-lim: `max_images_per_request` defaults to 2 (was 16; 3 large images in one
+    /// request got the server killed on a 30 GB UMA laptop), which is also what
+    /// `--print-default-config` writes out and what the shipped `config.example.json`
+    /// (`scripts/dist.example.config.json`) sets. Only that example is read here: it is the one
+    /// the public tree carries.
+    #[test]
+    fn max_images_per_request_default_is_two_and_the_shipped_example_matches() {
+        let base = r#"{"models_dir":"/tmp/m","device":"CPU","total_vram_gb":16.0"#;
+        let cfg = from_json(&format!("{base}}}"));
+        assert_eq!(cfg.max_images_per_request, 2);
+        assert_eq!(
+            Config::default_template().unwrap()["max_images_per_request"],
+            serde_json::json!(2)
+        );
+        let shipped: serde_json::Value =
+            serde_json::from_str(include_str!("../../scripts/dist.example.config.json")).unwrap();
+        assert_eq!(shipped["max_images_per_request"], serde_json::json!(2));
     }
 
     /// 0.9.1 S1: the stall watchdog keys default to 600 / 120 s (also what

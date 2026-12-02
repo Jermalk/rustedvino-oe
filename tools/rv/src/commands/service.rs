@@ -309,66 +309,9 @@ mod run {
             );
             return 0;
         }
-        let config = &ctx.res.config_file;
-        if !config.is_file() {
-            return fail(
-                ctx,
-                &format!("no config file at {}", config.display()),
-                &[
-                    (
-                        "note",
-                        "rv looks for $RUSTEDVINO_CONFIG, then a config.json next to rv, then \
-                         /opt/rustedvino/config.json"
-                            .to_owned(),
-                    ),
-                    (
-                        "help",
-                        "copy config.example.json to config.json next to rv and edit it".to_owned(),
-                    ),
-                    (
-                        "help",
-                        "or point RUSTEDVINO_CONFIG at your config file".to_owned(),
-                    ),
-                ],
-            );
-        }
-        let server_port = config_port(config);
-        if server_port != ctx.res.port {
-            return fail(
-                ctx,
-                &format!(
-                    "port {} was requested, but the server would listen on {server_port}",
-                    ctx.res.port
-                ),
-                &[
-                    (
-                        "note",
-                        format!(
-                            "the server takes its port from {} only; --port and RV_PORT steer rv, \
-                             not the server",
-                            config.display()
-                        ),
-                    ),
-                    (
-                        "help",
-                        format!(
-                            "set \"port\": {} in the config, or drop --port / RV_PORT",
-                            ctx.res.port
-                        ),
-                    ),
-                ],
-            );
-        }
-        let Some(exe) = server_exe() else {
-            return fail(
-                ctx,
-                "no rustedvino executable next to rv",
-                &[(
-                    "help",
-                    "run rv from the unpacked bundle directory, or start the server by hand"
-                        .to_owned(),
-                )],
-            );
+        let exe = match preflight(ctx) {
+            Ok(exe) => exe,
+            Err(code) => return code,
         };
         if let Some(dir) = exe.parent() {
             let others = servers_running_in(dir);
@@ -392,6 +335,76 @@ mod run {
         }
         ensure_keys_file(ctx);
         spawn_and_wait(ctx, &exe, supervise)
+    }
+
+    /// The checks of `start` that hold whether or not a server runs now (W9: `restart` runs them
+    /// before it stops anything): the config is a file, the server would listen on the port rv
+    /// was asked for, and a server executable sits next to rv. `Ok` = the executable; `Err` = the
+    /// exit code after the refusal was printed. Not here: "already running" and "a server from
+    /// this directory is still loading" — on a restart both are expected.
+    fn preflight(ctx: &Ctx) -> Result<std::path::PathBuf, i32> {
+        let config = &ctx.res.config_file;
+        if !config.is_file() {
+            return Err(fail(
+                ctx,
+                &format!("no config file at {}", config.display()),
+                &[
+                    (
+                        "note",
+                        "rv looks for $RUSTEDVINO_CONFIG, then a config.json next to rv, then \
+                         /opt/rustedvino/config.json"
+                            .to_owned(),
+                    ),
+                    (
+                        "help",
+                        "copy config.example.json to config.json next to rv and edit it".to_owned(),
+                    ),
+                    (
+                        "help",
+                        "or point RUSTEDVINO_CONFIG at your config file".to_owned(),
+                    ),
+                ],
+            ));
+        }
+        let server_port = config_port(config);
+        if server_port != ctx.res.port {
+            return Err(fail(
+                ctx,
+                &format!(
+                    "port {} was requested, but the server would listen on {server_port}",
+                    ctx.res.port
+                ),
+                &[
+                    (
+                        "note",
+                        format!(
+                            "the server takes its port from {} only; --port and RV_PORT steer rv, \
+                             not the server",
+                            config.display()
+                        ),
+                    ),
+                    (
+                        "help",
+                        format!(
+                            "set \"port\": {} in the config, or drop --port / RV_PORT",
+                            ctx.res.port
+                        ),
+                    ),
+                ],
+            ));
+        }
+        let Some(exe) = server_exe() else {
+            return Err(fail(
+                ctx,
+                "no rustedvino executable next to rv",
+                &[(
+                    "help",
+                    "run rv from the unpacked bundle directory, or start the server by hand"
+                        .to_owned(),
+                )],
+            ));
+        };
+        Ok(exe)
     }
 
     /// A fresh random admin key: `rv-` plus 48 hex digits from the kernel's random source.
@@ -856,6 +869,22 @@ mod run {
     }
 
     pub fn restart(ctx: &Ctx, force: bool) -> i32 {
+        restart_with(ctx, force, stop, start)
+    }
+
+    /// `restart` with its `stop` and `start` passed in (a test checks `stop` is never reached).
+    /// W9: start's pre-flight runs first, so a restart that `start` would refuse (a config that is
+    /// not a file, a port the server would not listen on, no server executable) refuses with
+    /// start's message and exit code and leaves the running server untouched.
+    fn restart_with(
+        ctx: &Ctx,
+        force: bool,
+        stop: impl FnOnce(&Ctx, bool) -> i32,
+        start: impl FnOnce(&Ctx, bool) -> i32,
+    ) -> i32 {
+        if let Err(code) = preflight(ctx) {
+            return code;
+        }
         let supervised = port_holder(ctx).is_some_and(|s| {
             [s.main_pid, s.worker_pid]
                 .into_iter()
@@ -981,6 +1010,67 @@ mod run {
             std::fs::write(&path, "{\"api_keys\":[\"k\"],\"admin_api_keys\":[]}").unwrap();
             assert!(!create_keys_file_if_missing(&path).unwrap());
             assert!(std::fs::read_to_string(&path).unwrap().contains("\"k\""));
+        }
+
+        /// A `Ctx` for `config` (written as given, `None` = no file) with rv asked for `port`; the
+        /// API points at a closed local port.
+        fn ctx_for(dir: &std::path::Path, config: Option<&str>, port: u16) -> crate::ctx::Ctx {
+            let path = dir.join("config.json");
+            if let Some(text) = config {
+                std::fs::write(&path, text).unwrap();
+            }
+            let res = crate::resolve::resolve(&crate::resolve::Inputs {
+                flag_port: Some(port),
+                default_config: Some(path),
+                ..crate::resolve::Inputs::default()
+            })
+            .unwrap();
+            crate::ctx::Ctx {
+                style: crate::ansi::Style::plain(),
+                host: "h".into(),
+                api: crate::api::Api::new("http://127.0.0.1:1".into(), None).unwrap(),
+                res,
+                pid_file: dir.join("rv.pid"),
+                json: false,
+            }
+        }
+
+        /// W9: a restart that `start` would refuse (the server would listen on another port, or
+        /// there is no config file) returns start's non-zero code and never calls `stop`, so the
+        /// running server stays up; the same refusal `start` gives.
+        #[test]
+        fn a_refused_restart_never_stops_the_running_server() {
+            let dir = tempfile::tempdir().unwrap();
+            for (config, port) in [
+                (Some(r#"{"port": 11437}"#), 11473),
+                (Some("{}"), 11473), // no port: the server's default, 11437
+                (None, 11437),
+            ] {
+                let ctx = ctx_for(dir.path(), config, port);
+                let stopped = std::cell::Cell::new(false);
+                let started = std::cell::Cell::new(false);
+                let code = super::restart_with(
+                    &ctx,
+                    false,
+                    |_, _| {
+                        stopped.set(true);
+                        0
+                    },
+                    |_, _| {
+                        started.set(true);
+                        0
+                    },
+                );
+                assert_ne!(code, 0, "{config:?} port {port}");
+                assert!(!stopped.get(), "{config:?}: stop was called");
+                assert!(!started.get(), "{config:?}: start was called");
+                assert_eq!(
+                    Err(code),
+                    super::preflight(&ctx).map(drop),
+                    "start's pre-flight gives the same code"
+                );
+                let _ = std::fs::remove_file(dir.path().join("config.json"));
+            }
         }
 
         #[test]

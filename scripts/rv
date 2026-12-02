@@ -970,10 +970,16 @@ def cmd_check(ctx: Ctx, args):
     if ram_needed is not None and ram_avail is not None:
         ram_line = f"  system RAM: needs {ram_needed:.1f} GB, {ram_avail:.1f} GB available"
         print(ram_line if body["fits"] else yellow(ram_line))
-    if body["would_evict"]:
+    # On a refusal `would_evict` is the server's whole sweep, which a load would NOT evict.
+    if body["fits"] and body["would_evict"]:
         print(f"  would evict: {', '.join(body['would_evict'])}")
     elif not body["fits"]:
         print(yellow("  does not fit even after evicting everything evictable"))
+        sweep = len(body["would_evict"] or [])
+        if sweep == 1:
+            print(yellow("  evicting the only evictable model would still not be enough"))
+        elif sweep > 1:
+            print(yellow(f"  evicting all {sweep} evictable models would still not be enough"))
     return 0 if body["fits"] else 1
 
 
@@ -1065,8 +1071,29 @@ def cmd_load(ctx: Ctx, args):
                 print(f"{OK} '{args.model}' is already loaded")
                 return 0
             if not check["fits"]:
+                # On a refusal `would_evict` is the server's whole sweep, which was NOT enough
+                # (and a refused load evicts nothing) -- same wording as the Rust `rv`.
+                sweep = len(check.get("would_evict") or [])
+                if sweep:
+                    why = ("even after evicting the only evictable model" if sweep == 1
+                           else f"even after evicting all {sweep} evictable models")
+                else:
+                    why = "with nothing evictable in the way"
+                # r092-adm: a newer server names the refusing gates (`refused_by`); say which.
+                # Each gate once (an older 0.9.2 candidate could list `system_memory` twice).
+                gates = list(dict.fromkeys(check.get("refused_by") or []))
+                limit = f" — refused by: {', '.join(gates)}" if gates else ""
+                # A RAM gate refuses: show the RAM figures too. On the `system` domain
+                # `system_memory` also names total RAM when the load can never fit in it.
+                ram_gates = {"system_ram_budget_gb", "live_free_memory"}
+                if check.get("domain") == "system":
+                    ram_gates.add("system_memory")
+                ram_need, ram_avail = check.get("ram_needed_gb"), check.get("ram_avail_gb")
+                ram = ""
+                if ram_need is not None and ram_avail is not None and ram_gates & set(gates):
+                    ram = f"; system RAM: needs {ram_need:.1f} GB, {ram_avail:.1f} GB available"
                 print(f"{BAD} '{args.model}' does not fit — needs {check['needed_gb']:.1f} GB, "
-                      f"{check['free_gb']:.1f} GB free, nothing left evictable")
+                      f"{check['free_gb']:.1f} GB free{ram}, {why}{limit}")
                 return 1
             if check["would_evict"]:
                 if not _confirm(f"loading '{args.model}' will evict: {', '.join(check['would_evict'])}. Proceed?",

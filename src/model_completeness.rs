@@ -33,7 +33,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::model_manager::engine::ModelKind;
-use crate::model_manager::lifecycle::{TtsBackend, detect_tts_backend};
+use crate::model_manager::lifecycle::{NumpyVoices, TtsBackend, detect_tts_backend};
 
 /// The result of checking one model directory against its kind's expected
 /// file set.
@@ -243,7 +243,8 @@ fn check_stt(model_dir: &Path, report: &mut CompletenessReport) {
 
 /// Kokoro/Coqui/Piper detection (`detect_tts_backend`) already proves their
 /// required files exist by construction — a successful match means
-/// nothing further to check. The `SpeechT5` arm is genuinely new: unlike
+/// nothing further to check; a detection error (e.g. a Kokoro voices file in
+/// the numpy format, or no ONNX beside it) is blocking. The `SpeechT5` arm is genuinely new: unlike
 /// the other two, `detect_tts_backend` treats `SpeechT5` as its bare
 /// fallback (whatever didn't match Kokoro or Coqui), never validating that
 /// `SpeechT5`'s own files are actually present. `SpeechT5` only ever
@@ -291,6 +292,9 @@ fn check_tts(model_dir: &Path, report: &mut CompletenessReport) {
                 &mut report.advisory_missing,
             );
         }
+        // The backend was found but its voices file is numpy: the refusal's own text, without
+        // the "could not determine" lead-in, which would be false here.
+        Err(e) if e.is::<NumpyVoices>() => report.blocking_missing.push(e.to_string()),
         Err(e) => report
             .blocking_missing
             .push(format!("could not determine TTS backend: {e}")),
@@ -566,6 +570,22 @@ mod tests {
         touch(&dir2.path().join("tokens.txt"));
         let report2 = check(dir2.path(), ModelKind::Tts);
         assert!(report2.is_complete(), "Coqui: {report2:?}");
+    }
+
+    /// A numpy Kokoro voices file is a blocking gap (the load's `FilesIncomplete`, 404),
+    /// found here before any engine is built.
+    #[test]
+    fn tts_kokoro_numpy_voices_is_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("voices-v1.0.bin"), b"PK\x03\x04npz").unwrap();
+        touch(&dir.path().join("kokoro-v1.0.onnx"));
+        let report = check(dir.path(), ModelKind::Tts);
+        assert!(!report.is_complete(), "{report:?}");
+        assert_eq!(report.blocking_missing.len(), 1, "{report:?}");
+        assert!(
+            report.blocking_missing[0].starts_with("Kokoro voices-v1.0.bin is a numpy voices file"),
+            "the backend was found: no \"could not determine\" lead-in: {report:?}"
+        );
     }
 
     #[test]

@@ -1,0 +1,351 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "id": "qwen3-0.6b",
+      "repo": "OpenVINO/Qwen3-0.6B-int4-ov",
+      "revision": "f864c6106efb6c7f7b4ef274a78a98e37210dddd",
+      "folder": "qwen3-0.6b-int4-ov",
+      "kind": "text_gen",
+      "size_gb": 0.45,
+      "licence": "apache-2.0",
+      "about": "Qwen3 0.6B, int4 (Intel's OpenVINO build). Smallest chat model; good first test."
+    },
+    {
+      "id": "qwen3-0.6b-int8",
+      "repo": "OpenVINO/Qwen3-0.6B-int8-ov",
+      "revision": "ac8e917fb8350f528ada41b02c60ea3a2853955f",
+      "folder": "qwen3-0.6b-int8-ov",
+      "kind": "text_gen",
+      "size_gb": 0.62,
+      "licence": "apache-2.0",
+      "about": "Qwen3 0.6B, int8 (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "qwen3-1.7b",
+      "repo": "jermalk/qwen3-1.7b-int4-ov",
+      "revision": "41ce3ab677383a07b1fc0e9ad926f777c6b85bc3",
+      "kind": "text_gen",
+      "size_gb": 1.21,
+      "licence": "apache-2.0",
+      "about": "Qwen3 1.7B, int4. General chat."
+    },
+    {
+      "id": "qwen3-4b",
+      "repo": "OpenVINO/Qwen3-4B-int4-ov",
+      "revision": "b467368d16b75df14055562fe927ae8e1f15f7ef",
+      "folder": "qwen3-4b-int4-ov",
+      "kind": "text_gen",
+      "size_gb": 2.29,
+      "licence": "apache-2.0",
+      "about": "Qwen3 4B, int4 (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "qwen3-8b-int4-cw",
+      "repo": "OpenVINO/Qwen3-8B-int4-cw-ov",
+      "revision": "27ae5b116eb7e6df79bac2ca7b7c0c9f63f79cb7",
+      "folder": "qwen3-8b-int4-cw-ov",
+      "kind": "text_gen",
+      "size_gb": 4.75,
+      "licence": "apache-2.0",
+      "about": "Qwen3 8B, int4 channel-wise (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "qwen3-8b",
+      "repo": "OpenVINO/Qwen3-8B-int4-ov",
+      "revision": "5c47abf4b8e12ebe8e99745bb0c1ec17e0c0abcc",
+      "folder": "qwen3-8b-int4-ov",
+      "kind": "text_gen",
+      "size_gb": 4.88,
+      "licence": "apache-2.0",
+      "about": "Qwen3 8B, int4 (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "bielik-11b-v3",
+      "repo": "jermalk/Bielik-11B-v3.0-Instruct-int4-ov",
+      "revision": "d13ba9a32fd38a6e56b815ce3ad812b820381129",
+      "folder": "bielik-11b-v3-int4-ov",
+      "kind": "text_gen",
+      "size_gb": 5.9,
+      "licence": "apache-2.0",
+      "about": "Bielik 11B v3 Instruct, int4 — Polish-first chat (SpeakLeash)."
+    },
+    {
+      "id": "qwen3-8b-int8",
+      "repo": "OpenVINO/Qwen3-8B-int8-ov",
+      "revision": "f82c978d714abc9c398efa361827a76d3cae5473",
+      "folder": "qwen3-8b-int8-ov",
+      "kind": "text_gen",
+      "size_gb": 8.22,
+      "licence": "apache-2.0",
+      "about": "Qwen3 8B, int8 (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "bespoke-nimble-9b",
+      "repo": "jermalk/Bespoke-Nimble-9B-decision-int8-ov",
+      "revision": "ad972cb6d9f2c4849d529ca634f86feccaa5d482",
+      "kind": "text_gen",
+      "size_gb": 9.0,
+      "licence": "apache-2.0",
+      "about": "Bespoke-Nimble 9B (decision build), int8. Chat."
+    },
+    {
+      "id": "qwen3-14b",
+      "repo": "OpenVINO/Qwen3-14B-int4-ov",
+      "revision": "f66026cfbcb3dac3e26d24f208a6bb79ab4b0754",
+      "folder": "qwen3-14b-int4-ov",
+      "kind": "text_gen",
+      "size_gb": 9.73,
+      "licence": "apache-2.0",
+      "about": "Qwen3 14B, int4 (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "bielik-11b-v3-int8",
+      "repo": "jermalk/Bielik-11B-v3.0-Instruct-int8-ov",
+      "revision": "bb506b6ea8d2854e3f3acde525b22f57faf92ab5",
+      "folder": "bielik-11b-v3-int8-ov",
+      "kind": "text_gen",
+      "size_gb": 11.18,
+      "licence": "apache-2.0",
+      "about": "Bielik 11B v3 Instruct, int8 — Polish-first chat (SpeakLeash)."
+    },
+    {
+      "id": "gpt-oss-20b",
+      "repo": "OpenVINO/gpt-oss-20b-int4-ov",
+      "revision": "720be2cec117d8578e5c47e747c32b658c8facca",
+      "kind": "text_gen",
+      "size_gb": 12.62,
+      "licence": "apache-2.0",
+      "about": "gpt-oss 20B (MoE), int4 (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "qwen3-14b-int8",
+      "repo": "OpenVINO/Qwen3-14B-int8-ov",
+      "revision": "113ab7f326d163ff226a4d0613108678b7d10f85",
+      "folder": "qwen3-14b-int8-ov",
+      "kind": "text_gen",
+      "size_gb": 14.8,
+      "licence": "apache-2.0",
+      "about": "Qwen3 14B, int8 (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "qwen3-coder-30b-a3b",
+      "repo": "OpenVINO/Qwen3-Coder-30B-A3B-Instruct-int4-ov",
+      "revision": "21140c68a63012da511fe50656319e00be2f6542",
+      "folder": "qwen3-coder-30b-a3b-int4-ov",
+      "kind": "text_gen",
+      "size_gb": 16.34,
+      "licence": "apache-2.0",
+      "about": "Qwen3-Coder 30B-A3B Instruct (MoE), int4 (Intel's OpenVINO build). Coding."
+    },
+    {
+      "id": "qwen3-8b-fp16",
+      "repo": "OpenVINO/Qwen3-8B-fp16-ov",
+      "revision": "0e0e2ae01f19d2946ce30146fded0bf30ed72a62",
+      "folder": "qwen3-8b-fp16-ov",
+      "kind": "text_gen",
+      "size_gb": 16.41,
+      "licence": "apache-2.0",
+      "about": "Qwen3 8B, fp16 (Intel's OpenVINO build). General chat."
+    },
+    {
+      "id": "phi-3.5-vision",
+      "repo": "OpenVINO/Phi-3.5-vision-instruct-int4-ov",
+      "revision": "e3ffacff38fd5554ac1f1ea769a81a7c69d1022b",
+      "folder": "phi-3.5-vision-int4-ov",
+      "kind": "vision",
+      "size_gb": 2.41,
+      "licence": "mit",
+      "about": "Phi-3.5-vision Instruct, int4 (Intel's OpenVINO build), vision + text."
+    },
+    {
+      "id": "qwen3.5-4b",
+      "repo": "jermalk/qwen3.5-4b-int4-ov",
+      "revision": "4bec6444e890870fc7e8acacd7e0214c9b237a1a",
+      "kind": "vision",
+      "size_gb": 3.5,
+      "licence": "apache-2.0",
+      "about": "Qwen3.5 4B, int4, vision + text."
+    },
+    {
+      "id": "qwen3.5-4b-int8",
+      "repo": "OpenVINO/Qwen3.5-4B-int8-ov",
+      "revision": "afd35214d0423cfe4292136c5d81bcf909bb0e16",
+      "folder": "qwen3.5-4b-int8-ov",
+      "kind": "vision",
+      "size_gb": 5.34,
+      "licence": "apache-2.0",
+      "about": "Qwen3.5 4B, int8 (Intel's OpenVINO build), vision + text."
+    },
+    {
+      "id": "qwen3-vl-8b",
+      "repo": "OpenVINO/Qwen3-VL-8B-Instruct-int4-ov",
+      "revision": "f3d0bc7e798a324a7cbb017de566f84d25cea0a4",
+      "folder": "qwen3-vl-8b-int4-ov",
+      "kind": "vision",
+      "size_gb": 5.46,
+      "licence": "apache-2.0",
+      "about": "Qwen3-VL 8B Instruct, int4 (Intel's OpenVINO build), vision + text."
+    },
+    {
+      "id": "qwen3.5-9b",
+      "repo": "OpenVINO/Qwen3.5-9B-int4-ov",
+      "revision": "ee5a3761d4524966dd6c1f1037694ebc581cb196",
+      "folder": "qwen3.5-9B-int4-ov",
+      "kind": "vision",
+      "size_gb": 6.28,
+      "licence": "apache-2.0",
+      "about": "Qwen3.5 9B, int4 (Intel's OpenVINO build), vision + text."
+    },
+    {
+      "id": "gemma-4-26b-a4b",
+      "repo": "OpenVINO/gemma-4-26b-a4b-it-int4-ov",
+      "revision": "7b3cbc98e24a9946e561f82c752ae26cd53fc660",
+      "kind": "vision",
+      "size_gb": 15.34,
+      "licence": "apache-2.0",
+      "about": "Gemma 4 26B-A4B it (MoE), int4 (Intel's OpenVINO build), vision + text."
+    },
+    {
+      "id": "qwen3.6-27b",
+      "repo": "OpenVINO/Qwen3.6-27B-int4-ov",
+      "revision": "423882015f31bcc8a376400ba2f9f5a4d53ab4c5",
+      "folder": "qwen3.6-27b-int4-ov",
+      "kind": "vision",
+      "size_gb": 15.97,
+      "licence": "apache-2.0",
+      "about": "Qwen3.6 27B, int4 (Intel's OpenVINO build), vision + text."
+    },
+    {
+      "id": "qwen3.8-27b",
+      "repo": "OpenVINO/Qwen3.8-27B-int4-ov",
+      "revision": "d15f4d91eccd11dd44f615ffdb539c61bf1f1e6e",
+      "folder": "qwen3.8-27b-int4-ov",
+      "kind": "vision",
+      "size_gb": 15.97,
+      "licence": "apache-2.0",
+      "about": "Qwen3.8 27B, int4 (Intel's OpenVINO build), vision + text."
+    },
+    {
+      "id": "qwen3.6-35b-a3b",
+      "repo": "OpenVINO/Qwen3.6-35B-A3B-int4-ov",
+      "revision": "0403b0e96d49e6a32494dd766c601493e9e0ef87",
+      "folder": "qwen3.6-35b-a3b-int4-ov",
+      "kind": "vision",
+      "size_gb": 19.43,
+      "licence": "apache-2.0",
+      "about": "Qwen3.6 35B-A3B (MoE), int4 (Intel's OpenVINO build), vision + text."
+    },
+    {
+      "id": "lcm-dreamshaper-v7",
+      "repo": "OpenVINO/LCM_Dreamshaper_v7-fp16-ov",
+      "revision": "dd6f0cf47b09e43f23125dbc3c79c7a3c3416309",
+      "folder": "lcm_dreamshaper_v7-fp16-ov",
+      "kind": "image_gen",
+      "size_gb": 3.36,
+      "licence": "mit",
+      "about": "LCM Dreamshaper v7, fp16 (Intel's OpenVINO build): text to image (few steps)."
+    },
+    {
+      "id": "sdxl",
+      "repo": "OpenVINO/stable-diffusion-xl-base-1.0-fp16-ov",
+      "revision": "8f44f7f88c800f26b037768b4e51cdfb6c6b9527",
+      "folder": "sdxl-fp16-ov",
+      "kind": "image_gen",
+      "size_gb": 6.95,
+      "licence": "openrail++",
+      "about": "Stable Diffusion XL base 1.0, fp16 (Intel's OpenVINO build): text to image."
+    },
+    {
+      "id": "flux-schnell",
+      "repo": "OpenVINO/FLUX.1-schnell-int4-ov",
+      "revision": "67f2ca1b786f707a3c1a7a1f0ae179641249f0c2",
+      "folder": "flux-schnell-int4-ov",
+      "kind": "image_gen",
+      "size_gb": 9.25,
+      "licence": "apache-2.0",
+      "about": "FLUX.1-schnell, int4 (Intel's OpenVINO build): text to image."
+    },
+    {
+      "id": "e5-large",
+      "repo": "jermalk/multilingual-e5-large-int8-ov",
+      "revision": "00930977336d37c7e148f21c37162850f791f516",
+      "kind": "embedding",
+      "size_gb": 0.59,
+      "licence": "mit",
+      "about": "multilingual-e5-large, int8: embeddings (/v1/embeddings)."
+    },
+    {
+      "id": "bge-reranker",
+      "repo": "jermalk/bge-reranker-v2-m3-int8-ov",
+      "revision": "7c97eda8e0bbb7a7e0594216b7c150b430c925cf",
+      "kind": "reranking",
+      "size_gb": 0.6,
+      "licence": "apache-2.0",
+      "about": "bge-reranker-v2-m3, int8: reranking (/v1/rerank)."
+    },
+    {
+      "id": "whisper-base",
+      "repo": "OpenVINO/whisper-base-fp16-ov",
+      "revision": "84fbe975a79a8c996fd32c036558f29e2db6670f",
+      "kind": "stt",
+      "size_gb": 0.15,
+      "licence": "apache-2.0",
+      "about": "Whisper base, fp16 (Intel's OpenVINO build): speech to text."
+    },
+    {
+      "id": "phowhisper-small",
+      "repo": "jermalk/PhoWhisper-small-int8-ov",
+      "revision": "e78f4b6d40349691867c940e3e0e0fefd4e15066",
+      "kind": "stt",
+      "size_gb": 0.25,
+      "licence": "bsd-3-clause",
+      "about": "PhoWhisper small, int8: Vietnamese speech to text (VinAI)."
+    },
+    {
+      "id": "phowhisper-medium",
+      "repo": "jermalk/PhoWhisper-medium-int8-ov",
+      "revision": "1dbb1bd4a6bc080e5cef69ae9abfd84de8a747e2",
+      "kind": "stt",
+      "size_gb": 0.78,
+      "licence": "bsd-3-clause",
+      "about": "PhoWhisper medium, int8: Vietnamese speech to text (VinAI)."
+    },
+    {
+      "id": "whisper-turbo",
+      "repo": "jermalk/whisper-large-v3-turbo-int8-ov",
+      "revision": "aa89539d1c61d6df75164dea96ccf906f1da4da2",
+      "kind": "stt",
+      "size_gb": 0.83,
+      "licence": "mit",
+      "about": "Whisper large-v3-turbo, int8: speech to text."
+    },
+    {
+      "id": "phowhisper-large",
+      "repo": "jermalk/PhoWhisper-large-int8-ov",
+      "revision": "24770926819f1daf347bef2c7762a646585a494a",
+      "kind": "stt",
+      "size_gb": 1.57,
+      "licence": "bsd-3-clause",
+      "about": "PhoWhisper large, int8: Vietnamese speech to text (VinAI)."
+    },
+    {
+      "id": "whisper-large-v3",
+      "repo": "OpenVINO/whisper-large-v3-int8-ov",
+      "revision": "5603442ef51120fc1d5bb6c8749d01592b14acb5",
+      "kind": "stt",
+      "size_gb": 1.57,
+      "licence": "apache-2.0",
+      "about": "Whisper large-v3, int8 (Intel's OpenVINO build): speech to text."
+    },
+    {
+      "id": "speecht5",
+      "repo": "jermalk/speecht5-tts-ov",
+      "revision": "8b3781b22a39099bd4dc0ea4cc4602323d5057d1",
+      "kind": "tts",
+      "size_gb": 0.64,
+      "licence": "mit",
+      "about": "SpeechT5 + HiFi-GAN: English text to speech."
+    }
+  ]
+}

@@ -17,8 +17,8 @@
 // through register → load → list → metrics → evict in a unit test with
 // no GPU. The real pipelines (and a non-stub handle carrying a command
 // channel + in-flight counter, like `cb_engine`/`vlm_engine`) land in R4
-// when each flow is actually implemented; until then every HTTP route
-// for these kinds returns 501 Not Implemented.
+// when each flow is actually implemented. (All four kinds have since been
+// served for real — see the note below; no route answers 501 for them.)
 // ============================================================
 
 // NOTE: `Embedding` (R4/G3), `Stt` (Phase 5.1c), `ImageGen` (Phase 5.3c), and

@@ -129,6 +129,12 @@ const CONTEXT_LENGTH_EXCEEDED_TOTAL: &str = "rustedvino_context_length_exceeded_
 /// alone, the pool is just busy right now" — conflating them would mislead
 /// an operator debugging which failure mode they're actually seeing.
 const POOL_CAPACITY_REJECTED_TOTAL: &str = "rustedvino_pool_capacity_rejected_total";
+
+/// W7 (0.9.2): special-token strings found in client text and neutralised before the chat
+/// template rendered (`neutralize_special_tokens`), per model — one per occurrence. Pushed from
+/// the handler layer (chat and realtime). Shows injection attempts and false positives; no
+/// content is ever logged.
+const SPECIAL_TOKENS_NEUTRALIZED_TOTAL: &str = "rustedvino_special_tokens_neutralized_total";
 const KV_MAX_TOKENS_CLAMPED_TOTAL: &str = "rustedvino_kv_max_tokens_clamped_total";
 
 /// Own-budget admission rejections: a single-slot model (`max_concurrent_streams
@@ -259,6 +265,7 @@ fn register_metrics() {
     register_state_gauges();
     register_hot_path_metrics();
     register_key_usage_metrics();
+    register_client_text_metrics();
     register_eviction_metrics();
     register_ov_cache_metrics();
     register_memory_metrics();
@@ -363,6 +370,19 @@ fn register_key_usage_metrics() {
         Unit::Seconds,
         "Unix timestamp of the most recent request attributed to this key suffix (see \
          rustedvino_key_usage_total). Same label, same safety contract, same 12-character floor."
+    );
+}
+
+/// Client-text safety — see [`SPECIAL_TOKENS_NEUTRALIZED_TOTAL`] (W7).
+fn register_client_text_metrics() {
+    describe_counter!(
+        SPECIAL_TOKENS_NEUTRALIZED_TOTAL,
+        Unit::Count,
+        "Occurrences of the model's own special-token strings (e.g. <|im_end|>) in client-supplied \
+         chat or realtime text that were neutralised (a U+2060 word joiner after the first \
+         character) before the chat template rendered, so they could not become control tokens \
+         (neutralize_special_tokens). Non-zero means injection attempts or text that merely \
+         quotes those strings."
     );
 }
 
@@ -650,6 +670,9 @@ impl HotMetrics {
     /// so per-kind throughput is aggregatable in Prometheus (R2).
     #[must_use]
     pub fn new(kind: ModelKind, model_id: &str, device: &str) -> Self {
+        // LFO P5: an engine starting on new labels resets the model's old series at once, scraped
+        // or not (see `reset_series`).
+        with_last_series(|last| note_labels(last, model_id, device, kind.label()));
         let model = model_id.to_owned();
         let dev = device.to_owned();
         let kind_label = kind.label();
@@ -818,6 +841,111 @@ pub(crate) fn test_sample(rendered: &str, metric: &str, label: &str) -> Option<f
         .and_then(|v| v.parse().ok())
 }
 
+/// `(device, kind)` label values each model's per-model state series were last written with.
+type SeriesLabels = std::collections::HashMap<String, (String, &'static str)>;
+
+/// Run `f` on the [`SeriesLabels`] of this process. Under `cfg(test)` the map is per thread:
+/// libtest runs each test on its own thread with its own local recorder, and a shared map would
+/// write one test's resets into another test's render.
+fn with_last_series<R>(f: impl FnOnce(&mut SeriesLabels) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static LAST: std::sync::LazyLock<std::sync::Mutex<SeriesLabels>> =
+            std::sync::LazyLock::new(Default::default);
+        // A panic while the map was held leaves it consistent (single inserts), so a poisoned
+        // lock is still usable.
+        let mut guard = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static LAST: std::cell::RefCell<SeriesLabels> = std::cell::RefCell::default();
+        }
+        LAST.with_borrow_mut(f)
+    }
+}
+
+/// LFO P5: a model that moved to another device (or was re-registered as another kind) would
+/// otherwise keep its old `(model, device, kind)` series at their last values forever (a stale
+/// `model_loaded 1`, a stale decode gauge). `metrics-exporter-prometheus` 0.16 cannot remove a
+/// single series, so the old label set's gauges are reset to 0 once, when the change is first
+/// seen: by an engine starting on the new labels ([`HotMetrics::new`], so a move between two
+/// scrapes, or on a box nobody scrapes, is caught too) or by a scrape. Counters and histograms
+/// are cumulative history and are left alone, as is the last-known
+/// `model_load_duration_seconds` (retained by design).
+fn reset_series(model: &str, device: &str, kind: &'static str) {
+    for name in [
+        REQUESTS_RUNNING,
+        REQUESTS_MAX,
+        REQUESTS_WAITING,
+        MODEL_LOADED,
+        KV_CACHE_POOL_GB,
+        MODEL_PINNED,
+        MODEL_PRIORITY,
+        KV_CACHE_USAGE_PERCENT,
+        KV_CACHE_USAGE_SUPPORTED,
+        KV_CACHE_PRESSURE_FLAGGED,
+        MODEL_GPU_MEMORY_ESTIMATE_BYTES,
+        TOKENS_PER_SECOND,
+    ] {
+        gauge!(name, "model" => model.to_owned(), "device" => device.to_owned(), "kind" => kind)
+            .set(0.0);
+    }
+    // The gate-mode gauge has no device label and is written only for a text model off the NPU
+    // (`record_state`): when the old labels had it, zero it, or a move to the NPU (no KV gate)
+    // would leave a mode at 1. A scrape that follows rewrites it for a new non-NPU placement.
+    if matches!(kind, "text_gen" | "vision") && !device.starts_with("NPU") {
+        for mode in ["legacy", "exact"] {
+            gauge!(KV_GATE_MODE, "model" => model.to_owned(), "mode" => mode).set(0.0);
+        }
+    }
+    tracing::info!(
+        model = %model,
+        old_device = %device,
+        old_kind = kind,
+        "model moved device or kind (or left the registry): the old series' gauges are reset to 0"
+    );
+}
+
+/// Record `(device, kind)` as `model`'s current labels in `last`, resetting the old label set's
+/// gauges when they differ.
+fn note_labels(last: &mut SeriesLabels, model: &str, device: &str, kind: &'static str) {
+    let now = (device.to_owned(), kind);
+    if let Some(old) = last.insert(model.to_owned(), now.clone())
+        && old != now
+    {
+        reset_series(model, &old.0, old.1);
+    }
+}
+
+/// The scrape's part of [`reset_series`]: every model in `snap` is noted with its labels, and a
+/// noted model that is no longer in `snap` (re-registered and not loaded since, typically on a
+/// new device, or removed) has its last series reset and is forgotten.
+///
+/// It compares label sets by string: the request handlers label their series with
+/// `ModelManager::record_device` (the record's `device`) and `m.device` is the same field, so
+/// the strings agree today. A series labelled with another spelling of the same device (the
+/// engine's own `GPU` vs the record's `GPU.0`) would read as a move and have its still-live
+/// gauges reset (h1 N2).
+fn reset_stale_series(last: &mut SeriesLabels, snap: &MetricsSnapshot) {
+    for m in &snap.models {
+        note_labels(last, &m.id, &m.device, m.kind.label());
+    }
+    let gone: Vec<String> = last
+        .keys()
+        .filter(|id| !snap.models.iter().any(|m| &m.id == *id))
+        .cloned()
+        .collect();
+    for id in gone {
+        if let Some((device, kind)) = last.remove(&id) {
+            reset_series(&id, &device, kind);
+        }
+    }
+}
+
 /// Set the state gauges from a live [`MetricsSnapshot`].
 ///
 /// Called by the `/metrics` handler immediately before rendering, so the
@@ -836,6 +964,34 @@ pub fn record_state(snap: &MetricsSnapshot) {
     // `snap.device`. A model placed off the primary device (an iGPU embedder, a
     // CPU model) is now labelled with its *actual* device. The VRAM gauges below
     // remain keyed by the primary `snap.device` (the box-level pool figure).
+    // The label map stays locked through the resets AND the writes, so two concurrent scrapes
+    // around a move cannot interleave a reset of one with the writes of the other.
+    with_last_series(|last| {
+        reset_stale_series(last, snap);
+        record_models(snap);
+    });
+    gauge!(GPU_POISONED).set(f64::from(u8::from(snap.gpu_poisoned)));
+    // Box-level aggregate VRAM gauges (backward-compat, single-domain view).
+    let primary = snap.device.as_str();
+    gauge!(VRAM_TOTAL_BYTES, "device" => primary.to_owned()).set(gb_to_bytes(snap.total_vram_gb));
+    gauge!(VRAM_USED_BYTES, "device" => primary.to_owned()).set(gb_to_bytes(snap.used_vram_gb));
+    // Measured process-wide device memory, read live at scrape time.
+    for ((driver, pdev, region), bytes) in crate::gpu_memory::read_process().unwrap_or_default() {
+        #[allow(clippy::cast_precision_loss)]
+        gauge!(PROCESS_GPU_MEMORY_BYTES, "driver" => driver, "pdev" => pdev, "region" => region)
+            .set(bytes as f64);
+    }
+    // Per-domain gauges (multi-GPU: each domain gets its own labelled series).
+    for (domain, total_gb, used_gb) in &snap.domain_vram {
+        gauge!(VRAM_TOTAL_BYTES, "domain" => domain.clone()).set(gb_to_bytes(*total_gb));
+        gauge!(VRAM_USED_BYTES, "domain" => domain.clone()).set(gb_to_bytes(*used_gb));
+    }
+    record_memory(&MemoryReadings::read());
+}
+
+/// The per-model state gauges of [`record_state`].
+#[allow(clippy::cast_precision_loss)]
+fn record_models(snap: &MetricsSnapshot) {
     for m in &snap.models {
         let model = m.id.as_str();
         let device = m.device.as_str();
@@ -889,23 +1045,6 @@ pub fn record_state(snap: &MetricsSnapshot) {
                 .set(secs);
         }
     }
-    gauge!(GPU_POISONED).set(f64::from(u8::from(snap.gpu_poisoned)));
-    // Box-level aggregate VRAM gauges (backward-compat, single-domain view).
-    let primary = snap.device.as_str();
-    gauge!(VRAM_TOTAL_BYTES, "device" => primary.to_owned()).set(gb_to_bytes(snap.total_vram_gb));
-    gauge!(VRAM_USED_BYTES, "device" => primary.to_owned()).set(gb_to_bytes(snap.used_vram_gb));
-    // Measured process-wide device memory, read live at scrape time.
-    for ((driver, pdev, region), bytes) in crate::gpu_memory::read_process().unwrap_or_default() {
-        #[allow(clippy::cast_precision_loss)]
-        gauge!(PROCESS_GPU_MEMORY_BYTES, "driver" => driver, "pdev" => pdev, "region" => region)
-            .set(bytes as f64);
-    }
-    // Per-domain gauges (multi-GPU: each domain gets its own labelled series).
-    for (domain, total_gb, used_gb) in &snap.domain_vram {
-        gauge!(VRAM_TOTAL_BYTES, "domain" => domain.clone()).set(gb_to_bytes(*total_gb));
-        gauge!(VRAM_USED_BYTES, "domain" => domain.clone()).set(gb_to_bytes(*used_gb));
-    }
-    record_memory(&MemoryReadings::read());
 }
 
 /// One scrape's process and host memory readings in bytes (C26). `None` = the OS could not
@@ -977,6 +1116,16 @@ pub(crate) fn record_kv_max_tokens_clamped(model_id: &str) {
 /// See [`POOL_CAPACITY_REJECTED_TOTAL`]'s description.
 pub(crate) fn record_pool_capacity_rejected(model_id: &str) {
     counter!(POOL_CAPACITY_REJECTED_TOTAL, "model" => model_id.to_owned()).increment(1);
+}
+
+/// Add `occurrences` neutralised special-token strings for `model_id` (W7); nothing when `0`.
+/// See [`SPECIAL_TOKENS_NEUTRALIZED_TOTAL`]'s description.
+pub(crate) fn record_special_tokens_neutralized(model_id: &str, occurrences: usize) {
+    if occurrences == 0 {
+        return;
+    }
+    counter!(SPECIAL_TOKENS_NEUTRALIZED_TOTAL, "model" => model_id.to_owned())
+        .increment(u64::try_from(occurrences).unwrap_or(u64::MAX));
 }
 
 /// See [`OWN_BUDGET_REJECTED_TOTAL`]'s description.
@@ -1138,6 +1287,27 @@ mod tests {
     /// the `gate` label distinguishing which pipeline rejected — the fix for
     /// a clean L0-gate rejection being fully invisible server-side
     /// (the project's internal engineering log).
+    /// W7: the neutralised-occurrence counter adds per model, and a request without any adds
+    /// no series.
+    #[test]
+    fn special_tokens_neutralized_counter_adds_occurrences_per_model() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            record_special_tokens_neutralized("qwen3-4b-int4-ov", 2);
+            record_special_tokens_neutralized("qwen3-4b-int4-ov", 3);
+            record_special_tokens_neutralized("gemma-4-e4b-it-int8-ov", 0);
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "rustedvino_special_tokens_neutralized_total{model=\"qwen3-4b-int4-ov\"} 5"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("gemma-4-e4b-it-int8-ov"), "{rendered}");
+    }
+
     #[test]
     fn context_length_exceeded_counter_increments_per_gate() {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -1478,6 +1648,157 @@ mod tests {
             );
             assert!((series_value(&evicted, MODEL_PINNED) - 1.0).abs() < f64::EPSILON);
             assert!((series_value(&evicted, MODEL_PRIORITY) - 100.0).abs() < f64::EPSILON);
+        });
+    }
+
+    /// The value of `metric` on the series whose labels contain `labels` (`None`: absent).
+    fn labelled(rendered: &str, metric: &str, labels: &str) -> Option<f64> {
+        rendered
+            .lines()
+            .find(|l| l.starts_with(&format!("{metric}{{")) && l.contains(labels))
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse().ok())
+    }
+
+    /// LFO P5: when a model moves device, the old `(model, device)` series stop reporting the
+    /// last values (a stale `model_loaded 1` and decode gauge); the new device's series carry
+    /// the live ones, and a later scrape on the same device resets nothing.
+    #[test]
+    fn device_change_resets_the_old_series() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let old = r#"device="GPU.1",kind="text_gen""#;
+        let new = r#"device="NPU",kind="text_gen""#;
+        metrics::with_local_recorder(&recorder, || {
+            record_state(&snap_with(true, 2, 16));
+            HotMetrics::new(ModelKind::TextGen, "qwen3-8b-int4-ov", "GPU.1")
+                .set_tokens_per_second(41.0);
+            let before = handle.render();
+            assert_eq!(labelled(&before, MODEL_LOADED, old), Some(1.0), "{before}");
+            assert_eq!(labelled(&before, TOKENS_PER_SECOND, old), Some(41.0));
+
+            let mut moved = snap_with(true, 1, 8);
+            moved.models[0].device = "NPU".to_owned();
+            record_state(&moved);
+            HotMetrics::new(ModelKind::TextGen, "qwen3-8b-int4-ov", "NPU")
+                .set_tokens_per_second(17.0);
+            let after = handle.render();
+            for metric in [
+                MODEL_LOADED,
+                TOKENS_PER_SECOND,
+                REQUESTS_RUNNING,
+                REQUESTS_MAX,
+                KV_CACHE_POOL_GB,
+                MODEL_PINNED,
+                MODEL_GPU_MEMORY_ESTIMATE_BYTES,
+            ] {
+                assert_eq!(
+                    labelled(&after, metric, old),
+                    Some(0.0),
+                    "{metric}:\n{after}"
+                );
+            }
+            // History is kept: the load duration is a past event.
+            assert_eq!(
+                labelled(&after, MODEL_LOAD_DURATION_SECONDS, old),
+                Some(12.5),
+                "{after}"
+            );
+            assert_eq!(labelled(&after, MODEL_LOADED, new), Some(1.0), "{after}");
+            assert_eq!(labelled(&after, REQUESTS_RUNNING, new), Some(1.0));
+
+            // A second scrape on the same device leaves the live decode gauge alone.
+            record_state(&moved);
+            let again = handle.render();
+            assert_eq!(
+                labelled(&again, TOKENS_PER_SECOND, new),
+                Some(17.0),
+                "{again}"
+            );
+            assert_eq!(labelled(&again, MODEL_LOADED, new), Some(1.0));
+        });
+    }
+
+    /// R1: a move between two scrapes (or with no scrape at all) is caught when the engine starts
+    /// on the new device: the old decode gauge is reset without any `record_state`, and so is the
+    /// way back (A -> B -> A).
+    #[test]
+    fn an_engine_on_a_new_device_resets_the_old_series_without_a_scrape() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let gpu = r#"model="m",device="GPU.1",kind="text_gen""#;
+        let npu = r#"model="m",device="NPU",kind="text_gen""#;
+        metrics::with_local_recorder(&recorder, || {
+            HotMetrics::new(ModelKind::TextGen, "m", "GPU.1").set_tokens_per_second(30.0);
+            HotMetrics::new(ModelKind::TextGen, "m", "NPU").set_tokens_per_second(12.0);
+            let r = handle.render();
+            assert_eq!(labelled(&r, TOKENS_PER_SECOND, gpu), Some(0.0), "{r}");
+            assert_eq!(labelled(&r, TOKENS_PER_SECOND, npu), Some(12.0), "{r}");
+            HotMetrics::new(ModelKind::TextGen, "m", "GPU.1").set_tokens_per_second(31.0);
+            let r = handle.render();
+            assert_eq!(labelled(&r, TOKENS_PER_SECOND, npu), Some(0.0), "{r}");
+            assert_eq!(labelled(&r, TOKENS_PER_SECOND, gpu), Some(31.0), "{r}");
+            // A second engine on the same labels resets nothing.
+            let _again = HotMetrics::new(ModelKind::TextGen, "m", "GPU.1");
+            assert_eq!(
+                labelled(&handle.render(), TOKENS_PER_SECOND, gpu),
+                Some(31.0)
+            );
+        });
+    }
+
+    /// R2: a model that leaves the snapshot (re-registered on a new device and not loaded yet,
+    /// or removed) has its last series reset by the next scrape, not only after a later load.
+    #[test]
+    fn a_model_gone_from_the_snapshot_has_its_series_reset() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let old = r#"device="GPU.1",kind="text_gen""#;
+        metrics::with_local_recorder(&recorder, || {
+            record_state(&snap_with(true, 1, 16));
+            assert_eq!(labelled(&handle.render(), MODEL_LOADED, old), Some(1.0));
+            let mut none = snap_with(false, 0, 0);
+            none.models.clear();
+            record_state(&none);
+            let r = handle.render();
+            for metric in [MODEL_LOADED, REQUESTS_MAX, KV_CACHE_POOL_GB, MODEL_PINNED] {
+                assert_eq!(labelled(&r, metric, old), Some(0.0), "{metric}:\n{r}");
+            }
+            assert!(
+                r.contains("rustedvino_kv_gate_mode{model=\"qwen3-8b-int4-ov\",mode=\"legacy\"} 0"),
+                "{r}"
+            );
+        });
+    }
+
+    /// R3: a text model that moves from a GPU (KV gate mode 1) to the NPU (no KV gate) does not
+    /// keep a mode at 1.
+    #[test]
+    fn a_move_to_the_npu_clears_the_kv_gate_mode() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let mut exact = snap_with(true, 0, 16);
+            exact.models[0].kv_gate_mode = "exact";
+            record_state(&exact);
+            assert!(
+                handle.render().contains(
+                    "rustedvino_kv_gate_mode{model=\"qwen3-8b-int4-ov\",mode=\"exact\"} 1"
+                )
+            );
+            let mut npu = snap_with(true, 0, 16);
+            npu.models[0].device = "NPU".to_owned();
+            npu.models[0].kv_gate_mode = "";
+            record_state(&npu);
+            let r = handle.render();
+            for mode in ["exact", "legacy"] {
+                assert!(
+                    r.contains(&format!(
+                        "rustedvino_kv_gate_mode{{model=\"qwen3-8b-int4-ov\",mode=\"{mode}\"}} 0"
+                    )),
+                    "{mode}:\n{r}"
+                );
+            }
         });
     }
 

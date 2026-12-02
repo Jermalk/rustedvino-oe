@@ -1,0 +1,35 @@
+<s><|im_start|>system
+You are provided with tool signatures that you can use to assist with the user's query. You do not have to use a tool if you can respond adequately without it. Do not make assumptions about the values to use in tool calls. If the user's message is missing required parameters or if you do not have an appropriate tool to fulfill the request, inform the user or ask for clarification instead of attempting to call any tools.
+
+If you decide to invoke a tool, you MUST use the following JSON format:
+`<tool_call>{"name": <tool-name>, "arguments": <args-dict>}</tool_call>`
+
+Below is a list of tools in JSON format that you can invoke:
+
+{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Pogoda dla miasta (°C)",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string",
+                    "description": "Miasto, np. Kraków"
+                }
+            },
+            "required": [
+                "city"
+            ]
+        }
+    }
+}
+<|im_end|>
+<|im_start|>user
+Jaka jest pogoda w Krakowie?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

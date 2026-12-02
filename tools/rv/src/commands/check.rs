@@ -55,6 +55,9 @@ fn no_fit_lines(ctx: &Ctx, body: &serde_json::Value, caps: Option<&refusal::Caps
     if body["headroom_refusal"].is_string() || busy {
         return plain_lines(body);
     }
+    if let Some(why) = refusal::grace_line(body) {
+        return vec![format!("  {why}")];
+    }
     no_fit_text(body, caps, refusal::nothing_loaded_now(ctx))
 }
 

@@ -6,14 +6,15 @@
 //   SpeechT5 (5.2a) — OpenVINO Text2SpeechPipeline, 16 kHz mono f32.
 //     `spawn_tts_engine(engine, …)` — dedicated OS thread; OV C++ calls block it.
 //
-//   Kokoro-82M (5.2b) — ONNX Runtime via `kokoro_tts::KokoroTts`, 24 kHz mono f32.
-//     `spawn_kokoro_engine(onnx_path, voices_path, …)` — dedicated OS thread with a
-//     mini tokio runtime (Kokoro synthesis is async-native via ORT).
+//   Kokoro-82M (5.2b) — direct `ort` session, 24 kHz mono f32.
+//     `spawn_kokoro_engine(onnx_path, voices_path, …)` — dedicated OS thread, fully
+//     synchronous ORT calls. Phonemes come from the operator-installed espeak-ng run
+//     as a separate program (`crate::pipelines::kokoro`, 0.9.2; it replaced the
+//     removed `kokoro-tts` crate, whose built-in G2P garbled English).
 //
 //   Coqui `pl/mai_female/vits` (5.2c, Polish) — direct `ort` session, 22.05 kHz
 //     mono f32. `spawn_coqui_vits_engine(onnx_path, tokens_path, …)` — dedicated
-//     OS thread, fully synchronous ORT calls (no embedded runtime needed, unlike
-//     Kokoro). Character-based model (no phonemizer) — see the project's internal engineering log for
+//     OS thread, fully synchronous ORT calls (as Kokoro and Piper). Character-based model (no phonemizer) — see the project's internal engineering log for
 //     why this replaced an earlier Piper/espeak-ng prototype (GPL-3.0, incompatible
 //     with RustedVINO's BSL→Apache-2.0 licensing plan).
 //
@@ -61,7 +62,7 @@ pub(crate) enum TtsCommand {
     Synthesize {
         text: String,
         /// Voice name — unused by `SpeechT5` (default speaker embedding);
-        /// mapped to a `kokoro_tts::Voice` variant for Kokoro.
+        /// one of the served Kokoro voice names (unknown → `af_heart`) for Kokoro.
         voice: Option<String>,
         /// Playback speed multiplier (0.25–4.0).  `SpeechT5` ignores this;
         /// Kokoro passes it as the per-voice speed parameter; Coqui VITS maps
@@ -387,6 +388,9 @@ pub fn spawn_tts_engine(
     let thread = std::thread::Builder::new()
         .name(format!("tts-engine-{model_id_owned}"))
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             tracing::info!(
                 model_id = %model_id_owned,
                 kind = ModelKind::Tts.label(),
@@ -452,26 +456,38 @@ pub fn spawn_tts_engine(
 
 // ── Kokoro-82M engine thread ──────────────────────────────────────────────────
 
-/// Spawn a dedicated OS thread owning a mini tokio runtime + Kokoro TTS engine.
+/// Spawn a dedicated OS thread owning an `ort` session for Kokoro-82M.
 ///
-/// Blocks the caller until the model finishes loading (the `KokoroTts::new` call
-/// completes inside the spawned thread and signals back via a sync channel), then
-/// returns the handle. Load errors are propagated back to the caller.
+/// Before accepting requests it runs [`crate::pipelines::kokoro::self_check`]:
+/// espeak-ng missing, or phonemizing the reference sentence differently from
+/// the reference front end (`kokoro_onnx` on espeak-ng 1.52), fails the load (as
+/// for Piper). The voice packs (`voices.bin`) are decoded here too, so a bad file,
+/// or one without the fallback voice `af_heart`, fails the load.
 ///
-/// The mini-runtime lives for the lifetime of the engine thread; synthesis is
-/// `async` via ORT internally, so the thread needs its own runtime — it must not
-/// share the server's runtime to avoid blocking async worker threads.
+/// Blocks the caller until the model finishes loading (the session is built
+/// inside the spawned thread, which signals back via a sync channel), then
+/// returns the handle. Synthesis is fully synchronous on that thread.
 ///
 /// # Errors
-/// Propagates Kokoro model-load errors and thread-spawn errors.
+/// The self-check, voice-pack and model-load errors, and thread-spawn errors.
 pub fn spawn_kokoro_engine(
     onnx_path: String,
-    voices_path: String,
+    voices_path: &str,
     model_id: &str,
     device: &str,
     queue_timeout: Duration,
 ) -> anyhow::Result<(TtsHandle, std::thread::JoinHandle<()>)> {
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<TtsCommand>(TTS_CHANNEL_CAP);
+    use crate::pipelines::kokoro;
+    kokoro::self_check(&kokoro::espeak_cli)?;
+    tracing::info!(model_id, "Kokoro espeak-ng self-check passed");
+    let voices = kokoro::VoicePacks::decode(
+        &std::fs::read(voices_path)
+            .with_context(|| format!("reading Kokoro voices {voices_path}"))?,
+    )
+    .with_context(|| format!("decoding Kokoro voices {voices_path}"))?;
+    voices.require_voice(kokoro::FALLBACK_VOICE)?;
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<TtsCommand>(TTS_CHANNEL_CAP);
     let sem = Arc::new(Semaphore::new(TTS_CHANNEL_CAP));
     // Sync channel: the engine thread signals load success/failure to this thread.
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
@@ -484,73 +500,66 @@ pub fn spawn_kokoro_engine(
     let thread = std::thread::Builder::new()
         .name(format!("kokoro-tts-{model_id_owned}"))
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
+            let mut session = match ort::session::Session::builder()
+                .and_then(|mut b| b.commit_from_file(&onnx_path))
+                .with_context(|| format!("Kokoro load: ONNX model {onnx_path}"))
             {
-                Ok(r) => r,
+                Ok(s) => s,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(anyhow::anyhow!("tokio runtime: {e}")));
+                    let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
+            tracing::info!(
+                model_id = %model_id_owned,
+                device = %device_owned,
+                espeak_voice = kokoro::ESPEAK_VOICE,
+                "Kokoro TTS engine loaded"
+            );
+            let _ = ready_tx.send(Ok(()));
 
-            rt.block_on(async move {
-                let tts = match kokoro_tts::KokoroTts::new(&onnx_path, &voices_path).await {
-                    Ok(t) => {
-                        tracing::info!(
-                            model_id = %model_id_owned,
-                            device = %device_owned,
-                            "Kokoro TTS engine loaded"
-                        );
-                        let _ = ready_tx.send(Ok(()));
-                        t
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(anyhow::anyhow!("Kokoro load: {e}")));
-                        return;
-                    }
-                };
-
-                let mut rx = cmd_rx;
-                while let Some(TtsCommand::Synthesize {
-                    text,
-                    voice,
+            while let Some(TtsCommand::Synthesize {
+                text,
+                voice,
+                speed,
+                reply,
+                started_at,
+                permit,
+            }) = cmd_rx.blocking_recv()
+            {
+                metrics.request_accepted(Modality::Text);
+                let result = kokoro_synthesize(
+                    &mut session,
+                    &voices,
+                    voice_from_str(voice.as_deref()),
+                    &text,
                     speed,
-                    reply,
-                    started_at,
-                    permit,
-                }) = rx.recv().await
-                {
-                    metrics.request_accepted(Modality::Text);
-                    let v = voice_from_str(voice.as_deref(), speed);
-                    let result = tts
-                        .synth(&text, v)
-                        .await
-                        .map(|(samples, _dur)| samples)
-                        .map_err(|e| anyhow::anyhow!("Kokoro synthesis: {e}"));
-                    let elapsed = started_at.elapsed();
-                    metrics.record_duration(Modality::Text, elapsed.as_secs_f64());
-                    if let Ok(ref samples) = result {
-                        #[allow(clippy::cast_precision_loss)]
-                        let duration_s = samples.len() as f64 / f64::from(KOKORO_SAMPLE_RATE);
-                        let rtf = elapsed.as_secs_f64() / duration_s.max(0.001);
-                        metrics.record_rtf(rtf);
-                        tracing::info!(
-                            model_id = %model_id_owned,
-                            elapsed_ms = elapsed.as_millis(),
-                            audio_s = format!("{duration_s:.2}"),
-                            rtf = format!("{rtf:.2}"),
-                            "Kokoro synthesis complete"
-                        );
-                    }
-                    crate::in_flight::finish(permit, reply, result); // release, then reply (0.9.1 C2)
-                }
-                tracing::info!(
-                    model_id = %model_id_owned,
-                    "Kokoro TTS engine thread exiting — all handles dropped"
+                    &kokoro::espeak_cli,
                 );
-            });
+                let elapsed = started_at.elapsed();
+                metrics.record_duration(Modality::Text, elapsed.as_secs_f64());
+                if let Ok(ref samples) = result {
+                    #[allow(clippy::cast_precision_loss)]
+                    let duration_s = samples.len() as f64 / f64::from(KOKORO_SAMPLE_RATE);
+                    let rtf = elapsed.as_secs_f64() / duration_s.max(0.001);
+                    metrics.record_rtf(rtf);
+                    tracing::info!(
+                        model_id = %model_id_owned,
+                        elapsed_ms = elapsed.as_millis(),
+                        audio_s = format!("{duration_s:.2}"),
+                        rtf = format!("{rtf:.2}"),
+                        "Kokoro synthesis complete"
+                    );
+                }
+                crate::in_flight::finish(permit, reply, result); // release, then reply (0.9.1 C2)
+            }
+            tracing::info!(
+                model_id = %model_id_owned,
+                "Kokoro TTS engine thread exiting — all handles dropped"
+            );
         })?;
 
     // Block until load succeeds or fails.  `recv` errors if the thread panicked
@@ -577,45 +586,115 @@ pub fn spawn_kokoro_engine(
     ))
 }
 
-/// Map an `Option<&str>` `OpenAI` voice name + speed to a [`kokoro_tts::Voice`] variant.
+/// The Kokoro voices served (the v1.0 English set, unchanged since 0.5.2b).
+const KOKORO_VOICES: [&str; 27] = [
+    "af_heart",
+    "af_bella",
+    "af_nicole",
+    "af_sky",
+    "af_kore",
+    "af_aoede",
+    "af_nova",
+    "af_sarah",
+    "af_jessica",
+    "af_alloy",
+    "af_river",
+    "bf_emma",
+    "bf_isabella",
+    "bf_alice",
+    "bf_lily",
+    "am_adam",
+    "am_michael",
+    "am_echo",
+    "am_eric",
+    "am_liam",
+    "am_onyx",
+    "am_puck",
+    "am_fenrir",
+    "bm_george",
+    "bm_lewis",
+    "bm_daniel",
+    "bm_fable",
+];
+
+/// Map an `Option<&str>` `OpenAI` voice name to a served Kokoro voice name.
 ///
 /// Defaults to `af_heart` (American Female, natural) when the name is absent or
 /// unrecognised. Unknown names emit a `warn` log rather than an error so callers
 /// get audio even with a typo.
-fn voice_from_str(name: Option<&str>, speed: f32) -> kokoro_tts::Voice {
-    match name.unwrap_or("af_heart") {
-        "af_heart" => kokoro_tts::Voice::AfHeart(speed),
-        "af_bella" => kokoro_tts::Voice::AfBella(speed),
-        "af_nicole" => kokoro_tts::Voice::AfNicole(speed),
-        "af_sky" => kokoro_tts::Voice::AfSky(speed),
-        "af_kore" => kokoro_tts::Voice::AfKore(speed),
-        "af_aoede" => kokoro_tts::Voice::AfAoede(speed),
-        "af_nova" => kokoro_tts::Voice::AfNova(speed),
-        "af_sarah" => kokoro_tts::Voice::AfSarah(speed),
-        "af_jessica" => kokoro_tts::Voice::AfJessica(speed),
-        "af_alloy" => kokoro_tts::Voice::AfAlloy(speed),
-        "af_river" => kokoro_tts::Voice::AfRiver(speed),
-        "bf_emma" => kokoro_tts::Voice::BfEmma(speed),
-        "bf_isabella" => kokoro_tts::Voice::BfIsabella(speed),
-        "bf_alice" => kokoro_tts::Voice::BfAlice(speed),
-        "bf_lily" => kokoro_tts::Voice::BfLily(speed),
-        "am_adam" => kokoro_tts::Voice::AmAdam(speed),
-        "am_michael" => kokoro_tts::Voice::AmMichael(speed),
-        "am_echo" => kokoro_tts::Voice::AmEcho(speed),
-        "am_eric" => kokoro_tts::Voice::AmEric(speed),
-        "am_liam" => kokoro_tts::Voice::AmLiam(speed),
-        "am_onyx" => kokoro_tts::Voice::AmOnyx(speed),
-        "am_puck" => kokoro_tts::Voice::AmPuck(speed),
-        "am_fenrir" => kokoro_tts::Voice::AmFenrir(speed),
-        "bm_george" => kokoro_tts::Voice::BmGeorge(speed),
-        "bm_lewis" => kokoro_tts::Voice::BmLewis(speed),
-        "bm_daniel" => kokoro_tts::Voice::BmDaniel(speed),
-        "bm_fable" => kokoro_tts::Voice::BmFable(speed),
-        other => {
-            tracing::warn!(voice = %other, "unknown Kokoro voice — falling back to af_heart");
-            kokoro_tts::Voice::AfHeart(speed)
-        }
+fn voice_from_str(name: Option<&str>) -> &'static str {
+    use crate::pipelines::kokoro::FALLBACK_VOICE;
+    let name = name.unwrap_or(FALLBACK_VOICE);
+    KOKORO_VOICES
+        .iter()
+        .find(|v| **v == name)
+        .copied()
+        .unwrap_or_else(|| {
+            tracing::warn!(voice = %name, "unknown Kokoro voice — falling back to af_heart");
+            FALLBACK_VOICE
+        })
+}
+
+/// One Kokoro synthesis: espeak-ng phonemes ([`crate::pipelines::kokoro::phonemize`]),
+/// split into runs the voice pack covers, one ONNX run per run, audio concatenated.
+fn kokoro_synthesize(
+    session: &mut ort::session::Session,
+    voices: &crate::pipelines::kokoro::VoicePacks,
+    voice: &str,
+    text: &str,
+    speed: f32,
+    espeak: &crate::pipelines::piper::EspeakFn,
+) -> anyhow::Result<Vec<f32>> {
+    use crate::pipelines::kokoro::{MAX_PHONEMES, phonemize, split_batches, token_ids};
+    let phonemes = phonemize(text, espeak)?;
+    anyhow::ensure!(!phonemes.text.is_empty(), "no speakable text in input");
+    // A run of n tokens takes pack row n, so it may be at most rows - 1 long.
+    let rows = voices
+        .rows(voice)
+        .ok_or_else(|| anyhow::anyhow!("Kokoro voice '{voice}' is not in voices.bin"))?;
+    let limit = (MAX_PHONEMES - 1).min(rows.saturating_sub(1));
+    let mut audio = Vec::new();
+    for batch in split_batches(&phonemes.text, limit) {
+        let ids = token_ids(&batch);
+        let style = voices.style(voice, ids.len())?;
+        audio.extend(kokoro_run(session, &ids, style, speed)?);
     }
+    Ok(audio)
+}
+
+/// One Kokoro-82M ONNX run: `tokens` = `[0, ids…, 0]`, `style` = one voice-pack row,
+/// `speed`; returns `audio` (24 kHz mono f32).
+fn kokoro_run(
+    session: &mut ort::session::Session,
+    ids: &[i64],
+    style: &[f32],
+    speed: f32,
+) -> anyhow::Result<Vec<f32>> {
+    let mut tokens = Vec::with_capacity(ids.len() + 2);
+    tokens.push(0_i64);
+    tokens.extend_from_slice(ids);
+    tokens.push(0);
+    let len = i64::try_from(tokens.len()).context("input text too long")?;
+    let width = i64::try_from(style.len()).context("style row too wide")?;
+    let tokens = ort::value::Tensor::<i64>::from_array(([1_i64, len], tokens))
+        .context("building `tokens` tensor")?;
+    let style = ort::value::Tensor::<f32>::from_array(([1_i64, width], style.to_vec()))
+        .context("building `style` tensor")?;
+    let speed = ort::value::Tensor::<f32>::from_array(([1_i64], vec![speed]))
+        .context("building `speed` tensor")?;
+    let outputs = session
+        .run(ort::inputs![
+            "tokens" => tokens,
+            "style" => style,
+            "speed" => speed,
+        ])
+        .context("Kokoro ORT session run failed")?;
+    let (_shape, samples) = outputs
+        .get("audio")
+        .context("Kokoro model has no `audio` output — not a Kokoro v1.0 ONNX file")?
+        .try_extract_tensor::<f32>()
+        .context("extracting Kokoro audio tensor")?;
+    Ok(samples.to_vec())
 }
 
 // ── Coqui `pl/mai_female/vits` engine thread (Polish) ─────────────────────────
@@ -780,6 +859,9 @@ pub fn spawn_coqui_vits_engine(
     let thread = std::thread::Builder::new()
         .name(format!("coqui-vits-tts-{model_id_owned}"))
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             let vocab = match load_coqui_vits_vocab(Path::new(&tokens_path)) {
                 Ok(v) => v,
                 Err(e) => {
@@ -960,6 +1042,9 @@ pub fn spawn_piper_engine(
     let thread = std::thread::Builder::new()
         .name(format!("piper-tts-{model_id_owned}"))
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             let mut session = match ort::session::Session::builder()
                 .and_then(|mut b| b.commit_from_file(&onnx_path))
                 .with_context(|| format!("loading Piper ONNX model {onnx_path}"))
@@ -1602,5 +1687,76 @@ mod active_contract_tests {
             "no piece after the commit"
         );
         assert_eq!(settle_active(&h).await, 0);
+    }
+
+    #[test]
+    fn kokoro_voice_names_keep_the_served_set() {
+        assert_eq!(voice_from_str(None), "af_heart");
+        assert_eq!(voice_from_str(Some("bm_fable")), "bm_fable");
+        assert_eq!(voice_from_str(Some("am_michael")), "am_michael");
+        // A voice in voices.bin but never served (e.g. Japanese) still falls back.
+        assert_eq!(voice_from_str(Some("jf_alpha")), "af_heart");
+        assert_eq!(voice_from_str(Some("nope")), "af_heart");
+    }
+
+    // ── r092-k1 measurement probes (need the Kokoro model and/or espeak-ng) ──
+
+    /// The Kokoro model dir for the probes: `RV_KOKORO_DIR` (kokoro-v1.0*.onnx + voices.bin).
+    fn kokoro_probe_files() -> (String, String) {
+        let dir = std::path::PathBuf::from(std::env::var("RV_KOKORO_DIR").unwrap());
+        let onnx = [
+            "kokoro-v1.0.int8.onnx",
+            "kokoro-v1.0.fp16.onnx",
+            "kokoro-v1.0.onnx",
+        ]
+        .into_iter()
+        .map(|n| dir.join(n))
+        .find(|p| p.is_file())
+        .unwrap();
+        (
+            onnx.to_string_lossy().into_owned(),
+            dir.join("voices.bin").to_string_lossy().into_owned(),
+        )
+    }
+
+    /// Render a WAV offline with our engine path (for the listening check), optionally
+    /// with another espeak-ng voice than en-us (comparison only — the server always uses
+    /// en-us). `RV_KOKORO_DIR=… RV_KOKORO_VOICE=bf_emma RV_KOKORO_ESPEAK=en-gb
+    /// RV_KOKORO_TEXT=… RV_KOKORO_OUT=out.wav cargo test kokoro_render_wav -- --ignored`
+    #[test]
+    #[ignore = "needs the Kokoro model and espeak-ng; run with --ignored"]
+    fn kokoro_render_wav() {
+        let (onnx, voices_path) = kokoro_probe_files();
+        let voices =
+            crate::pipelines::kokoro::VoicePacks::decode(&std::fs::read(&voices_path).unwrap())
+                .unwrap();
+        let espeak_voice = std::env::var("RV_KOKORO_ESPEAK").unwrap_or_else(|_| "en-us".into());
+        let espeak = move |_: &str, t: &str| crate::pipelines::kokoro::espeak_cli(&espeak_voice, t);
+        let voice = std::env::var("RV_KOKORO_VOICE").unwrap_or_else(|_| "af_heart".into());
+        let text = std::env::var("RV_KOKORO_TEXT").unwrap();
+        let mut session = ort::session::Session::builder()
+            .and_then(|mut b| b.commit_from_file(&onnx))
+            .unwrap();
+        let audio = kokoro_synthesize(&mut session, &voices, &voice, &text, 1.0, &espeak).unwrap();
+        let mut wav = Vec::with_capacity(44 + audio.len() * 2);
+        let data_len = u32::try_from(audio.len() * 2).unwrap();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&KOKORO_SAMPLE_RATE.to_le_bytes());
+        wav.extend_from_slice(&(KOKORO_SAMPLE_RATE * 2).to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in audio {
+            #[allow(clippy::cast_possible_truncation)]
+            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(std::env::var("RV_KOKORO_OUT").unwrap(), wav).unwrap();
     }
 }

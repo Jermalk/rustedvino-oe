@@ -49,7 +49,7 @@ use crate::metrics::{HotMetrics, Modality};
 use crate::model_manager::{ManagedEngine, ModelKind};
 use crate::ov_cb::{FinishReason, GenParams};
 use crate::ov_pipeline::{NpuGenOutcome, OvPipeline};
-use crate::streaming::{StreamEvent, TokenSender};
+use crate::streaming::{StreamEvent, TokenSender, client_gone_before_generate};
 
 /// NPU admission-gate size (also the reported `max_concurrency`): up to this
 /// many requests may be queued/generating before the gate returns
@@ -412,6 +412,9 @@ pub fn spawn_npu_engine(
     let thread = std::thread::Builder::new()
         .name(format!("npu-engine-{model_id_owned}"))
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             tracing::info!(
                 model_id = model_id_owned,
                 device,
@@ -428,6 +431,12 @@ pub fn spawn_npu_engine(
                         started_at,
                         permit,
                     } => {
+                        // r092-rcA O1: as on the vision engine, a request whose client is
+                        // already gone is not generated for (no prefill cancel on the NPU).
+                        if client_gone_before_generate(&token_tx, &model_id_owned, "npu") {
+                            drop(permit);
+                            continue;
+                        }
                         run_generate(
                             &mut pipeline,
                             &model_id_owned,
@@ -614,12 +623,17 @@ fn run_generate<S>(
 
     // Chunk accounting and the budget: see `NpuStream`.
     let mut stream = NpuStream::new(model_id, started_at, params);
+    // r092-sp: keep-specials strip on the raw chunks (`true` = continue, this engine's
+    // convention; see `keep_specials::ChunkFeed`).
+    let mut feed =
+        crate::keep_specials::ChunkFeed::new(pipeline.keep_specials(), params.keep_specials, true);
     let result = pipeline.generate(prompt, params, |text| {
         // 0.9.1 S1: every streamer callback is progress (it fires on decoded text only, so a long
         // run of tokens that decode to nothing reads as silence — a documented limit).
         liveness.progress();
-        stream.on_chunk(text, token_tx, metrics)
+        feed.feed(text, |t| stream.on_chunk(t, token_tx, metrics))
     });
+    feed.finish(|t| stream.on_chunk(t, token_tx, metrics));
     let NpuStream {
         first_chunk_at,
         output,
@@ -670,6 +684,9 @@ struct NpuStream<'a> {
     /// their running sum.
     acct: ChunkAccounting,
     stopped_by_client: bool,
+    /// r092-rp item 2: the generation stopped because the server ended the reply at a client
+    /// stop string (a finished request, unlike `stopped_by_client`).
+    server_ended: bool,
     /// 0.9.1 strict thinking budget: one per delivered chunk against the budget scaled to chunks
     /// (`chunk_budget` with `NPU_TOKENS_PER_CHUNK_PERCENT`, 1.04 tokens a chunk, from the note
     /// on `acct` above), like the VLM's: the stop lands near the budget, approximately.
@@ -685,6 +702,7 @@ impl<'a> NpuStream<'a> {
             output: String::new(),
             acct: ChunkAccounting::default(),
             stopped_by_client: false,
+            server_ended: false,
             budget: crate::thinking_budget::chunk_tracker_for(
                 params.reasoning,
                 params.thinking_budget,
@@ -738,7 +756,21 @@ impl<'a> NpuStream<'a> {
                 false
             }
             Err(TrySendError::Closed(_)) => {
-                self.stopped_by_client = true;
+                // r092-rp item 2: the server ended the reply at a client stop string (the
+                // handler marked the receiver) — the generation stops as for a disconnect, but
+                // the request is a finished one (counted, prefill sample), logged at DEBUG.
+                if token_tx.ended_by_server() {
+                    if !self.server_ended {
+                        self.server_ended = true;
+                        tracing::debug!(
+                            model_id = self.model_id,
+                            "NPU reply ended by the server at a client stop string — stopping \
+                             its generation"
+                        );
+                    }
+                } else {
+                    self.stopped_by_client = true;
+                }
                 false
             }
         }
@@ -1713,6 +1745,45 @@ mod active_contract_tests {
             sample(&r, "rustedvino_prefill_tokens_per_second_count", "u-npu"),
             Some(1.0)
         );
+    }
+
+    /// r092-rp item 2: a closed channel stops the NPU generation either way (`false`); a
+    /// receiver the handler marked as a server-side end (client stop string) is NOT a client
+    /// stop, so the tail records it as a finished request; a plain drop records nothing.
+    #[test]
+    fn rp_a_server_ended_npu_reply_stops_and_is_counted_as_finished() {
+        for server in [true, false] {
+            let (tx, rx) = crate::streaming::stream_channel();
+            let metrics = HotMetrics::new(ModelKind::TextGen, "rp-npu", "NPU");
+            let params = GenParams::default();
+            let mut stream = NpuStream::new("rp-npu", Instant::now(), &params);
+            if server {
+                rx.end_by_server();
+            } else {
+                drop(rx);
+            }
+            assert!(!stream.on_chunk("a", &tx, &metrics), "stops");
+            assert!(!stream.on_chunk("b", &tx, &metrics), "stops again");
+            assert_eq!(stream.stopped_by_client, !server, "server {server}");
+            assert_eq!(stream.server_ended, server);
+            let (_, r) = run_npu_usage_with(
+                (
+                    stream.stopped_by_client,
+                    crate::thinking_budget::BudgetOutcome::default(),
+                ),
+                "ab",
+                Some(30),
+                2,
+                None,
+                |s: &str| Ok(s.len()),
+            );
+            let want = if server { Some(30.0) } else { Some(0.0) };
+            assert_eq!(
+                sample(&r, "rustedvino_prompt_tokens_total", "u-npu"),
+                want,
+                "server {server}"
+            );
+        }
     }
 
     /// Drives the real NPU streamer callback (`NpuStream::on_chunk`) the way `OvPipeline` does —

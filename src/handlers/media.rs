@@ -142,9 +142,28 @@ pub async fn translations(
     speech_to_text(&state, multipart, SttTask::Translate).await
 }
 
+/// The `model_cannot_translate` message, consistent with the model's language list (r092-rp
+/// item 5): "English-only" only for a model whose files say so (`is_multilingual: false`); a
+/// model that lists several languages but whose `generation_config.json` does not declare
+/// translation (`is_multilingual: true` and a `translate` task) is told that instead.
+fn cannot_translate_message(
+    languages: Option<&crate::pipelines::stt::SttLanguages>,
+) -> &'static str {
+    let english_only =
+        languages.is_none_or(|l| l.source == crate::pipelines::stt::LanguageSource::EnglishOnly);
+    if english_only {
+        "this Whisper model is English-only and cannot translate — use a \
+         multilingual Whisper model (not an .en one)"
+    } else {
+        "this Whisper model's generation_config.json does not declare translation \
+         (\"is_multilingual\": true and a \"translate\" task in \"task_to_id\"), so it is not \
+         given the translate task — use a Whisper model that declares it"
+    }
+}
+
 /// Shared body of the two Whisper routes.
 async fn speech_to_text(state: &AppState, multipart: Multipart, task: SttTask) -> Response {
-    let req = match parse_request(multipart).await {
+    let req = match parse_request(state, multipart).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -180,8 +199,7 @@ async fn speech_to_text(state: &AppState, multipart: Multipart, task: SttTask) -
         };
         if task == SttTask::Translate && !handle.can_translate() {
             return bad_request(
-                "this Whisper model is English-only and cannot translate — use a \
-                 multilingual Whisper model (not an .en one)",
+                cannot_translate_message(mm.stt_languages(&req.model).as_ref()),
                 "model_cannot_translate",
             );
         }
@@ -250,12 +268,49 @@ async fn speech_to_text(state: &AppState, multipart: Multipart, task: SttTask) -
     render(&transcription, req.response_format, task)
 }
 
+/// FM-3 + r092-stt: normalise the raw `language` hint (`PL`, `pl-PL` -> `pl`; `auto` or empty ->
+/// detect) and check it against `model`'s own language list (read at registration, so an
+/// unloaded model has one too). A code the model has no token for is a 400 `invalid_language`
+/// (`param: "language"`) here instead of a 500 from inside the pipeline; the message names the
+/// model when Whisper knows the code but this model does not. An unknown or non-STT model (or no
+/// model manager) is checked against the full Whisper list, as before; its own error comes later.
+#[allow(clippy::result_large_err)]
+fn check_language(
+    state: &AppState,
+    model: &str,
+    raw: Option<&str>,
+) -> Result<Option<String>, Response> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let languages = state
+        .model_manager
+        .as_ref()
+        .and_then(|mm| mm.stt_languages(model));
+    // R-1: an English-only model accepts `en` but is given no language (see
+    // `language_for_engine`).
+    crate::pipelines::stt::language_for_engine(raw, languages.as_ref().map(|l| (model, l))).map_err(
+        |message| {
+            openai_error_with_param(
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                Some("invalid_language"),
+                Some("language"),
+            )
+        },
+    )
+}
+
 /// Drain the multipart body into a validated [`TranscriptionRequest`], or an
 /// error `Response` (400) on a malformed body / missing required field.
 // Response is the idiomatic "early-return a ready-built HTTP error" type used
 // throughout this handler module; called once per request, not a hot loop.
 #[allow(clippy::result_large_err)]
-async fn parse_request(mut multipart: Multipart) -> Result<TranscriptionRequest, Response> {
+async fn parse_request(
+    state: &AppState,
+    mut multipart: Multipart,
+) -> Result<TranscriptionRequest, Response> {
     let mut file: Option<Vec<u8>> = None;
     let mut model: Option<String> = None;
     let mut language: Option<String> = None;
@@ -302,24 +357,10 @@ async fn parse_request(mut multipart: Multipart) -> Result<TranscriptionRequest,
     let model = model
         .filter(|m| !m.is_empty())
         .ok_or_else(|| bad_request("missing required field 'model'", "missing_model"))?;
-    // FM-3: normalise the hint (`PL`, `pl-PL` -> `pl`; `auto` -> detect) and refuse a code Whisper
-    // has no token for here, as a 400, instead of a 500 from inside the pipeline.
-    let language = match language
-        .as_deref()
-        .map(crate::pipelines::stt::normalize_language)
-    {
-        None => None,
-        Some(Ok(l)) => l,
-        Some(Err(message)) => {
-            return Err(openai_error_with_param(
-                StatusCode::BAD_REQUEST,
-                message,
-                "invalid_request_error",
-                Some("invalid_language"),
-                Some("language"),
-            ));
-        }
-    };
+    // Checked here, against the target model's own list ([`check_language`]), at the same point as
+    // in 0.9.1: before `response_format` (an invalid pair reports `invalid_language` first) and
+    // before the model is resolved (a refused language must not trigger an `on_demand` load).
+    let language = check_language(state, &model, language.as_deref())?;
     let response_format =
         ResponseFormat::parse(response_format_raw.as_deref()).ok_or_else(|| {
             bad_request(
@@ -2465,5 +2506,329 @@ mod tests {
             header(&headers, "x-rustedvino-tts-segments"),
             Some(n.to_string().as_str())
         );
+    }
+
+    // ── r092-stt: per-model STT languages ────────────────────────────────
+
+    mod stt_languages {
+        use crate::app_state::AppState;
+        use crate::model_manager::ModelManager;
+        use crate::model_manager::config::LoadPolicy;
+        use crate::model_manager::lifecycle::MockEngineFactory;
+        use crate::pipelines::stt::per_model_language_tests::{
+            EN_ONLY_JSON, fixture, lang_to_id_json,
+        };
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+        use tower::ServiceExt as _;
+
+        pub(crate) const V3: &str = "whisper-v3-stt";
+        pub(crate) const V2: &str = "whisper-v2-stt";
+        pub(crate) const EN: &str = "whisper-tiny-stt.en";
+        pub(crate) const NO_FILES: &str = "whisper-nofiles-stt";
+        const LAZY_V2: &str = "lazy-v2-stt";
+        const CHAT: &str = "chat-m";
+        const BOUNDARY: &str = "r092sttboundary";
+
+        /// A manager over fixture model dirs: v3 (100 codes), v2 (99), an English-only `.en`
+        /// model, one with no `generation_config.json` (fallback), an `on_demand` v2 left
+        /// unloaded, and a text model. The four STT models besides the lazy one are loaded.
+        pub(crate) async fn app() -> (axum::Router, Arc<ModelManager>, tempfile::TempDir) {
+            let root = tempfile::tempdir().unwrap();
+            fixture(root.path(), V3, &lang_to_id_json(100));
+            fixture(root.path(), V2, &lang_to_id_json(99));
+            fixture(root.path(), LAZY_V2, &lang_to_id_json(99));
+            fixture(root.path(), EN, EN_ONLY_JSON);
+            std::fs::create_dir_all(root.path().join(NO_FILES)).unwrap();
+            std::fs::create_dir_all(root.path().join(CHAT)).unwrap();
+            let mut cfg = crate::model_manager::tests::make_config(
+                &[
+                    (V3, 0.5),
+                    (V2, 0.5),
+                    (EN, 0.5),
+                    (NO_FILES, 0.5),
+                    (LAZY_V2, 0.5),
+                    (CHAT, 0.5),
+                ],
+                40.0,
+            );
+            cfg.models_dir = root.path().to_path_buf();
+            if let Some(e) = cfg.models.get_mut(LAZY_V2) {
+                e.policy.load = LoadPolicy::OnDemand;
+            }
+            let mm = Arc::new(
+                ModelManager::new(cfg, Arc::new(MockEngineFactory::default()))
+                    .await
+                    .unwrap(),
+            );
+            for id in [V3, V2, EN, NO_FILES] {
+                mm.load_model(id).await.unwrap();
+            }
+            let app = crate::create_router(AppState::new().with_model_manager(Arc::clone(&mm)));
+            (app, mm, root)
+        }
+
+        fn multipart(fields: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut b = Vec::new();
+            for &(name, content) in fields {
+                b.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+                let disposition = if name == "file" {
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n"
+                        .to_owned()
+                } else {
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n")
+                };
+                b.extend_from_slice(disposition.as_bytes());
+                b.extend_from_slice(content);
+                b.extend_from_slice(b"\r\n");
+            }
+            b.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+            b
+        }
+
+        /// POST to `route` with `model` and an optional `language`; `(status, body json)`.
+        async fn post(
+            app: &axum::Router,
+            route: &str,
+            model: &str,
+            language: Option<&str>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut fields: Vec<(&str, &[u8])> = vec![
+                ("model", model.as_bytes()),
+                ("file", b"RIFF0000WAVE"),
+                ("response_format", b"verbose_json"),
+            ];
+            if let Some(l) = language {
+                fields.push(("language", l.as_bytes()));
+            }
+            post_fields(app, route, &fields).await
+        }
+
+        async fn post_fields(
+            app: &axum::Router,
+            route: &str,
+            fields: &[(&str, &[u8])],
+        ) -> (StatusCode, serde_json::Value) {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(route)
+                        .header(
+                            "content-type",
+                            format!("multipart/form-data; boundary={BOUNDARY}"),
+                        )
+                        .body(axum::body::Body::from(multipart(fields)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        const TRANSCRIBE: &str = "/v1/audio/transcriptions";
+        const TRANSLATE: &str = "/v1/audio/translations";
+
+        fn assert_refused(status: StatusCode, json: &serde_json::Value, model: &str) {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+            assert_eq!(json["error"]["type"], "invalid_request_error");
+            assert_eq!(json["error"]["code"], "invalid_language");
+            assert_eq!(json["error"]["param"], "language");
+            let msg = json["error"]["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&format!("model '{model}'")) && msg.contains("GET /v1/admin/models"),
+                "{msg}"
+            );
+        }
+
+        /// v3 accepts `yue`, v2 refuses it naming the model; normalisation is unchanged
+        /// (`pl-PL` -> `pl`, `auto` -> detect); a code Whisper has no token for keeps today's
+        /// message. Both routes.
+        #[tokio::test]
+        async fn http_routes_check_the_models_own_list() {
+            let (app, _mm, _root) = app().await;
+            for route in [TRANSCRIBE, TRANSLATE] {
+                let (s, j) = post(&app, route, V3, Some("yue")).await;
+                assert_eq!(s, StatusCode::OK, "{route} {j}");
+                if route == TRANSCRIBE {
+                    assert_eq!(j["language"], "yue");
+                }
+                let (s, j) = post(&app, route, V3, Some("pl-PL")).await;
+                assert_eq!(s, StatusCode::OK, "{route} {j}");
+                if route == TRANSCRIBE {
+                    assert_eq!(j["language"], "pl");
+                }
+                let (s, j) = post(&app, route, V2, Some("yue")).await;
+                assert_refused(s, &j, V2);
+                let (s, _) = post(&app, route, V2, Some("auto")).await;
+                assert_eq!(s, StatusCode::OK, "{route}");
+                let (s, j) = post(&app, route, V3, Some("xx")).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST);
+                assert_eq!(j["error"]["code"], "invalid_language");
+                let msg = j["error"]["message"].as_str().unwrap();
+                assert!(msg.contains("pl-PL") && !msg.contains(V3), "{msg}");
+            }
+        }
+
+        /// r092-rp item 5: a file with `lang_to_id` but no `is_multilingual` lists its languages
+        /// and is refused translation (unchanged); the refusal no longer calls it English-only.
+        /// An `.en` model (and an unknown list) keeps the English-only text.
+        #[test]
+        fn the_cannot_translate_message_matches_the_language_list() {
+            use crate::pipelines::stt::resolve_stt_languages;
+            let root = tempfile::tempdir().unwrap();
+            fixture(
+                root.path(),
+                "nomulti",
+                r#"{"lang_to_id": {"<|en|>": 50259, "<|pl|>": 50269}, "task_to_id": {"translate": 50359}}"#,
+            );
+            fixture(root.path(), "en", EN_ONLY_JSON);
+            let dir = root.path().join("nomulti");
+            assert_eq!(crate::ov_whisper::resolve_can_translate(&dir), Some(false));
+            let nomulti = resolve_stt_languages("nomulti", &dir);
+            assert_eq!(nomulti.codes.len(), 2);
+            let msg = super::super::cannot_translate_message(Some(&nomulti));
+            assert!(!msg.contains("English-only"), "{msg}");
+            assert!(msg.contains("is_multilingual"), "{msg}");
+            let en = resolve_stt_languages("en", &root.path().join("en"));
+            for l in [Some(&en), None] {
+                let msg = super::super::cannot_translate_message(l);
+                assert!(msg.contains("English-only"), "{msg}");
+            }
+        }
+
+        /// The `.en` fixture accepts only `en`. On `/translations` a language refusal comes
+        /// first (the hint is checked before the model is resolved); without a hint the
+        /// English-only model is `model_cannot_translate` as before.
+        #[tokio::test]
+        async fn english_only_model_accepts_only_en() {
+            let (app, _mm, _root) = app().await;
+            // R-1: accepted, but the engine is given no language (the mock echoes `None` as
+            // "english"); GenAI refuses any language for a model that is not multilingual.
+            for lang in [Some("en-US"), Some("en"), Some("auto"), None] {
+                let (s, j) = post(&app, TRANSCRIBE, EN, lang).await;
+                assert_eq!(s, StatusCode::OK, "{lang:?} {j}");
+                assert_eq!(j["language"], "english", "{lang:?}: engine got no language");
+            }
+            // A multilingual model still gets the hint.
+            let (_, j) = post(&app, TRANSCRIBE, V2, Some("en")).await;
+            assert_eq!(j["language"], "en");
+            let (s, j) = post(&app, TRANSCRIBE, EN, Some("pl")).await;
+            assert_refused(s, &j, EN);
+            assert!(
+                j["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("it accepts en;")
+            );
+            let (s, j) = post(&app, TRANSLATE, EN, Some("pl")).await;
+            assert_refused(s, &j, EN);
+            let (s, j) = post(&app, TRANSLATE, EN, None).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+            assert_eq!(j["error"]["code"], "model_cannot_translate");
+        }
+
+        /// P-2(b): an invalid `language` together with an invalid `response_format` reports
+        /// `invalid_language` first, as in 0.9.1 — for a per-model refusal and for an unknown code.
+        #[tokio::test]
+        async fn invalid_language_is_reported_before_invalid_response_format() {
+            let (app, _mm, _root) = app().await;
+            for (model, lang) in [(V2, &b"yue"[..]), (V3, b"xx")] {
+                let fields: [(&str, &[u8]); 4] = [
+                    ("model", model.as_bytes()),
+                    ("file", b"RIFF0000WAVE"),
+                    ("response_format", b"xml"),
+                    ("language", lang),
+                ];
+                let (s, j) = post_fields(&app, TRANSCRIBE, &fields).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST);
+                assert_eq!(j["error"]["code"], "invalid_language", "{model}");
+            }
+            let fields: [(&str, &[u8]); 3] = [
+                ("model", V2.as_bytes()),
+                ("file", b"RIFF0000WAVE"),
+                ("response_format", b"xml"),
+            ];
+            let (_, j) = post_fields(&app, TRANSCRIBE, &fields).await;
+            assert_eq!(j["error"]["code"], "invalid_response_format");
+        }
+
+        /// No usable metadata: the full Whisper list (today's behaviour), `yue` included.
+        #[tokio::test]
+        async fn fallback_model_accepts_the_full_list() {
+            let (app, mm, _root) = app().await;
+            assert_eq!(
+                mm.stt_languages(NO_FILES).map(|l| l.codes.len()),
+                Some(crate::pipelines::stt::WHISPER_LANGUAGES.len())
+            );
+            for lang in ["yue", "haw", "en"] {
+                let (s, j) = post(&app, TRANSCRIBE, NO_FILES, Some(lang)).await;
+                assert_eq!(s, StatusCode::OK, "{lang} {j}");
+            }
+        }
+
+        /// A refused language on an unloaded `on_demand` model is a 400 before any load: the
+        /// list comes from registration, not from a pipeline.
+        #[tokio::test]
+        async fn refused_language_does_not_load_an_on_demand_model() {
+            let (app, mm, _root) = app().await;
+            assert_eq!(mm.stt_languages(LAZY_V2).map(|l| l.codes.len()), Some(99));
+            let (s, j) = post(&app, TRANSCRIBE, LAZY_V2, Some("yue")).await;
+            assert_refused(s, &j, LAZY_V2);
+            assert_eq!(
+                mm.model_state(LAZY_V2),
+                Some(crate::model_manager::ModelState::NotLoaded)
+            );
+        }
+
+        /// `GET /v1/admin/models`: `languages` on STT entries (model order), omitted elsewhere.
+        #[tokio::test]
+        async fn admin_models_lists_languages_on_stt_entries_only() {
+            let (app, _mm, _root) = app().await;
+            let resp = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/v1/admin/models")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let models = json["models"].as_array().unwrap();
+            let langs = |id: &str| {
+                models
+                    .iter()
+                    .find(|m| m["id"] == id)
+                    .unwrap_or_else(|| panic!("{id} listed"))
+                    .get("languages")
+                    .cloned()
+            };
+            let v3 = langs(V3).unwrap();
+            let v3 = v3.as_array().unwrap();
+            assert_eq!(v3.len(), 100);
+            assert_eq!(v3[0], "en");
+            assert_eq!(v3[99], "yue");
+            assert_eq!(langs(V2).unwrap().as_array().unwrap().len(), 99);
+            assert_eq!(langs(EN).unwrap(), serde_json::json!(["en"]));
+            let fallback = langs(NO_FILES).unwrap();
+            assert_eq!(
+                fallback.as_array().unwrap().len(),
+                100,
+                "fallback = full list"
+            );
+            assert_eq!(langs(LAZY_V2).unwrap().as_array().unwrap().len(), 99);
+            assert_eq!(langs(CHAT), None, "omitted (not null) for a non-STT model");
+        }
     }
 }

@@ -32,6 +32,21 @@ use crate::model_manager::{Config, ModelManager};
 /// Unix-only).
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
+/// The server's multi-thread tokio runtime builder (`main.rs` builds it). On
+/// Linux every runtime and blocking-pool thread (`spawn_blocking` runs
+/// `OpenVINO` loads) gets the crash handler's 64 KiB signal stack, as engine
+/// threads do; std's own is ~8 KiB (W6a). In `--supervise` mode the same
+/// runtime runs the supervisor, which installs no crash handler: the stacks
+/// are then unused, which is harmless.
+#[must_use]
+pub fn server_runtime_builder() -> tokio::runtime::Builder {
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    b.enable_all();
+    #[cfg(target_os = "linux")]
+    b.on_thread_start(crate::crash_handler::prepare_engine_thread);
+    b
+}
+
 /// Records the process start time (first call wins; later calls are no-ops).
 /// [`bootstrap`] calls it first, so a second binary linking this crate gets it
 /// for free.
@@ -250,6 +265,15 @@ pub fn clear_restore_warning(model_id: &str) {
                 || x.code == WARN_MODELS_DIR_MISSING
                 || x.code == WARN_MODELS_DIR_EMPTY)
         });
+    }
+}
+
+/// r092-f2 W7 N2: drop the startup warning `code` of `model_id` (a message starting
+/// `'<model_id>' `) once a later load shows the problem is gone.
+pub fn clear_model_warning(code: &str, model_id: &str) {
+    let prefix = format!("'{model_id}' ");
+    if let Ok(mut w) = STARTUP_WARNINGS.lock() {
+        w.retain(|x| !(x.code == code && x.message.starts_with(&prefix)));
     }
 }
 

@@ -39,6 +39,10 @@ pub struct Summary {
     pub decode_by_device: Vec<(String, f64)>,
     /// Every device's effective prefill p50, sorted by device.
     pub prefill_by_device: Vec<(String, Quantile)>,
+    /// `false` for a kind that does not decode text (embedding, reranking, STT, TTS, image,
+    /// decision): the server exports a decode gauge reading 0 for those, and the summary line
+    /// shows `-` instead of `0.0 tok/s`. `true` when the kind is a text kind or unknown.
+    pub decodes_text: bool,
 }
 
 impl Summary {
@@ -117,9 +121,19 @@ pub fn summarize_with<H: BuildHasher>(
                 device,
                 decode_by_device,
                 prefill_by_device,
+                decodes_text: loaded_kind(samples, m).is_none_or(kind_decodes_text),
             }
         })
         .collect()
+}
+
+/// `false` for the server's kind labels whose engines do not decode text (their decode gauge is
+/// a meaningless 0); `true` for `text_gen`, `vision` and any label `rv` does not know.
+fn kind_decodes_text(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "embedding" | "reranking" | "stt" | "tts" | "image_gen" | "decision"
+    )
 }
 
 /// The `kind` label of `model`'s first `rustedvino_model_loaded == 1` series.
@@ -200,7 +214,9 @@ pub fn summary_line(s: &Summary) -> String {
     } else {
         s.prefill_p50.map_or_else(|| "-".to_owned(), quantile_text)
     };
-    let decode = if s.ambiguous(&s.decode_by_device) {
+    let decode = if !s.decodes_text {
+        "-".to_owned()
+    } else if s.ambiguous(&s.decode_by_device) {
         s.decode_by_device
             .iter()
             .map(|(d, v)| format!("{v:.1} tok/s ({d})"))
@@ -246,7 +262,9 @@ fn summary_json(s: &Summary) -> Value {
         "effective_prefill_p50_tok_s": p50,
         "effective_prefill_p50_above": above,
         "effective_prefill_p50_by_device": prefill_by_device,
-        "decode_tok_s": s.decode,
+        // h1 P1 (0.9.2): `null` for a kind that does not decode text, like the `-` of the line;
+        // the server's own per-device figures stay in `decode_tok_s_by_device` and `samples`.
+        "decode_tok_s": if s.decodes_text { s.decode } else { None },
         "decode_tok_s_by_device": decode_by_device,
     })
 }
@@ -379,6 +397,7 @@ rustedvino_model_loaded{model=\"qwen\",device=\"GPU.1\",kind=\"text_gen\"} 1\n\
 rustedvino_model_loaded{model=\"gone\",device=\"GPU.1\",kind=\"text_gen\"} 0\n\
 rustedvino_model_loaded{model=\"emb\",device=\"GPU.0\",kind=\"embedding\"} 1\n\
 rustedvino_tokens_per_second{model=\"qwen\",device=\"GPU.1\",kind=\"text_gen\"} 41.25\n\
+rustedvino_tokens_per_second{model=\"emb\",device=\"GPU.0\",kind=\"embedding\"} 0\n\
 rustedvino_prefill_tokens_per_second_bucket{model=\"qwen\",device=\"GPU.1\",kind=\"text_gen\",modality=\"text\",le=\"1000\"} 1\n\
 rustedvino_prefill_tokens_per_second_bucket{model=\"qwen\",device=\"GPU.1\",kind=\"text_gen\",modality=\"text\",le=\"2000\"} 3\n\
 rustedvino_prefill_tokens_per_second_bucket{model=\"qwen\",device=\"GPU.1\",kind=\"text_gen\",modality=\"text\",le=\"+Inf\"} 3\n\
@@ -546,6 +565,63 @@ rustedvino_tokens_per_second{model=\"m\"} 10\n";
         );
         assert!(!out.contains("rustedvino_model_loaded{"), "{out}");
         assert!(!out.contains("_bucket"), "{out}");
+    }
+
+    /// H3: a kind that does not decode text shows `decode -`, not the server's `0.0 tok/s`; a text
+    /// kind keeps its figure (even 0.0), and a kind `rv` does not know is shown as before.
+    #[test]
+    fn non_text_kinds_show_no_decode_figure() {
+        let body = "rustedvino_model_loaded{model=\"stt\",device=\"CPU\",kind=\"stt\"} 1\n\
+rustedvino_tokens_per_second{model=\"stt\",device=\"CPU\",kind=\"stt\"} 0\n\
+rustedvino_model_loaded{model=\"tts\",device=\"CPU\",kind=\"tts\"} 1\n\
+rustedvino_tokens_per_second{model=\"tts\",device=\"CPU\",kind=\"tts\"} 0\n\
+rustedvino_model_loaded{model=\"rr\",device=\"CPU\",kind=\"reranking\"} 1\n\
+rustedvino_tokens_per_second{model=\"rr\",device=\"CPU\",kind=\"reranking\"} 0\n\
+rustedvino_model_loaded{model=\"img\",device=\"CPU\",kind=\"image_gen\"} 1\n\
+rustedvino_tokens_per_second{model=\"img\",device=\"CPU\",kind=\"image_gen\"} 0\n\
+rustedvino_model_loaded{model=\"dec\",device=\"CPU\",kind=\"decision\"} 1\n\
+rustedvino_tokens_per_second{model=\"dec\",device=\"CPU\",kind=\"decision\"} 0\n\
+rustedvino_model_loaded{model=\"llm\",device=\"CPU\",kind=\"text_gen\"} 1\n\
+rustedvino_tokens_per_second{model=\"llm\",device=\"CPU\",kind=\"text_gen\"} 0\n\
+rustedvino_model_loaded{model=\"vl\",device=\"CPU\",kind=\"vision\"} 1\n\
+rustedvino_tokens_per_second{model=\"vl\",device=\"CPU\",kind=\"vision\"} 0\n\
+rustedvino_model_loaded{model=\"new\",device=\"CPU\",kind=\"future_kind\"} 1\n\
+rustedvino_tokens_per_second{model=\"new\",device=\"CPU\",kind=\"future_kind\"} 0\n";
+        let out = render(body, None, false).unwrap();
+        for m in ["stt", "tts", "rr", "img", "dec"] {
+            assert!(
+                out.lines()
+                    .any(|l| l == format!("{m}  effective prefill unknown \u{b7} decode -")),
+                "{m}:\n{out}"
+            );
+        }
+        for m in ["llm", "vl", "new"] {
+            assert!(
+                out.contains(&format!(
+                    "{m}  effective prefill unknown \u{b7} decode 0.0 tok/s"
+                )),
+                "{m}:\n{out}"
+            );
+        }
+        // `--json`: `decode_tok_s` is `null` for those kinds too (h1 P1, 0.9.2); the server's
+        // per-device figure stays in `decode_tok_s_by_device`; text and unknown kinds keep 0.0.
+        let v: Value = serde_json::from_str(&render(body, None, true).unwrap()).unwrap();
+        let model = |id: &str| {
+            v["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["model"] == id)
+                .unwrap()
+                .clone()
+        };
+        for m in ["stt", "tts", "rr", "img", "dec"] {
+            assert_eq!(model(m)["decode_tok_s"], Value::Null, "{m}");
+        }
+        assert_eq!(model("stt")["decode_tok_s_by_device"]["CPU"], 0.0);
+        for m in ["llm", "vl", "new"] {
+            assert_eq!(model(m)["decode_tok_s"], 0.0, "{m}");
+        }
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub mod config;
 pub mod engine;
 pub(crate) mod headroom;
 pub(crate) mod image_footprint;
+pub(crate) mod image_tokens;
 pub(crate) mod kv_capacity;
 pub(crate) mod kv_headroom;
 pub(crate) mod kv_precision;
@@ -412,7 +413,8 @@ pub enum ModelError {
     /// → HTTP 400
     WrongKind(String),
     /// The load was refused for memory: before anything was evicted because the model can
-    /// never fit (system RAM floor or VRAM budget; the message names the numbers), or by
+    /// never fit (system RAM floor or VRAM budget; the message names the numbers) or does not fit
+    /// in the live free system memory now ([`live_memory_refusal`], transient), or by
     /// `GenAI`'s own free-memory check after admission (MR-2; transient, retry after an
     /// unload). Models already evicted for the load are named (F1). A capacity refusal, not a
     /// server fault.
@@ -479,11 +481,9 @@ impl std::fmt::Display for ModelError {
                 f,
                 "model '{id}' is registered but its directory was not found under models_dir — check the config entry and models_dir for a stale or misspelled model_id"
             ),
-            Self::FilesIncomplete(id, missing) => write!(
-                f,
-                "model '{id}' is missing required files: {} — re-run the model conversion/export for this model",
-                missing.join(", ")
-            ),
+            Self::FilesIncomplete(id, missing) => {
+                f.write_str(&files_incomplete_message(id, missing))
+            }
             Self::TemplateUnreadable { model, path, cause } => write!(
                 f,
                 "model '{model}': its chat_template override {} cannot be read ({cause}); the load \
@@ -550,6 +550,44 @@ impl std::fmt::Display for ModelError {
 }
 
 impl std::error::Error for ModelError {}
+
+/// Completeness gaps that are not missing files but unusable ones, and end with their own fix:
+/// `(fix the gap ends with, what the message says the model has)`. For these, "is missing
+/// required files" would be false and the generic "re-run the model conversion/export" advice
+/// would contradict the fix.
+const GAP_FIXES: &[(&str, &str)] = &[(
+    crate::pipelines::kokoro::NUMPY_VOICES_FIX,
+    "has an unusable voices file",
+)];
+
+/// The text of [`ModelError::FilesIncomplete`], shared by its `Display` (admin answers, logs)
+/// and the inference 404 body (`handlers::error`).
+///
+/// When every gap is one of [`GAP_FIXES`], the message says what the model has (its lead-in,
+/// taken from the first gap) and the gaps, with no re-export advice: `model 'kokoro-tts' has an
+/// unusable voices file: Kokoro voices-v1.0.bin is a numpy voices file (…)`. Otherwise —
+/// ordinary missing files, or a list that mixes them with such a gap — it is `model '<id>' is
+/// missing required files: <all gaps, comma-separated> — re-run the model conversion/export for
+/// this model`, since the ordinary gaps still need that advice.
+#[must_use]
+pub(crate) fn files_incomplete_message(id: &str, missing: &[String]) -> String {
+    let own_fix_lead = |gap: &String| {
+        GAP_FIXES
+            .iter()
+            .find(|(fix, _)| gap.ends_with(fix))
+            .map(|(_, lead)| *lead)
+    };
+    let list = missing.join(", ");
+    let all_own_fix = missing.iter().all(|gap| own_fix_lead(gap).is_some());
+    if let (true, Some(lead)) = (all_own_fix, missing.first().and_then(own_fix_lead)) {
+        format!("model '{id}' {lead}: {list}")
+    } else {
+        format!(
+            "model '{id}' is missing required files: {list} — re-run the model conversion/export \
+             for this model"
+        )
+    }
+}
 
 // ---- State machine ----------------------------------------------------
 
@@ -619,6 +657,53 @@ pub(crate) const CONFIG_INVALID_PREFIX: &str = "config.json is invalid: ";
 /// is still running).
 const UNATTRIBUTED_BLOB_GRACE: std::time::Duration = std::time::Duration::from_mins(30);
 
+/// What a load learned about a model's chat template (r092-rcA D4, R1), decided once per load.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TemplateFacts {
+    /// The template is a configured `chat_template` override.
+    pub(crate) overridden: bool,
+    /// A vision model's template is confirmed to be the one `OpenVINO GenAI` renders
+    /// ([`template::genai_renders_this_template`]); `false` for every other kind.
+    pub(crate) genai_same: bool,
+    /// r092-sp (design (c)): a Bielik model whose template honours `enable_thinking`: a request
+    /// with no thinking signal renders with thinking off ([`template::bielik_thinking_off`]).
+    pub(crate) thinking_default_off: bool,
+    /// r092-sp fix round: the load's resolved keep-specials decode facts (R1 think split, R2).
+    pub(crate) keep: crate::keep_specials::KeepDecode,
+}
+
+/// r092-rcA N2: one INFO line per vision load — whether the chat handler pre-flights a request's
+/// render (`template_preflight`, the rule of `ChatContext::template_preflight`) and why. A
+/// configured override always switches it off, whatever the file check found.
+fn log_template_preflight(model_id: &str, overridden: bool, check: template::GenaiTemplateCheck) {
+    let (on, reason) = if overridden {
+        (
+            false,
+            "a chat_template override is configured (GenAI renders its own)",
+        )
+    } else {
+        (check.confirmed(), check.reason())
+    };
+    tracing::info!(
+        model_id,
+        template_preflight = if on { "on" } else { "off" },
+        reason,
+        "vision template pre-flight"
+    );
+}
+
+/// r092-f2 W1: the order every model listing uses (`GET /v1/models`, `GET /v1/admin/models`):
+/// chat-capable kinds (text and vision chat) first, then all others, each group by id ascending
+/// (byte order). A client that takes the first entry as its default model (`Open WebUI`) then gets a
+/// chat model, and the same one on every call. The kind is the one resolved at registration, so a
+/// model does not move when it loads.
+fn sort_for_listing(models: &mut [ModelInfo]) {
+    models.sort_by(|a, b| {
+        let other = |m: &ModelInfo| !matches!(m.kind, ModelKind::TextGen | ModelKind::Vision);
+        (other(a), a.id.as_str()).cmp(&(other(b), b.id.as_str()))
+    });
+}
+
 struct ModelRecord {
     state: ModelState,
     /// The running load's result slot while a load is in its blocking engine construction
@@ -670,6 +755,10 @@ struct ModelRecord {
     last_headroom_spec: Option<headroom::HeadroomSpec>,
     /// The KV precision decision of the last load, for the admin API.
     kv_resolution: Option<KvResolutionInfo>,
+    /// r092-f2 U9: the prefix-caching setting the loaded engine was built with
+    /// ([`lifecycle::applied_prefix_caching`]); `None` while not loaded and for an engine without
+    /// the setting. Set at the load commit, cleared with the pool facts at unload.
+    prefix_caching: Option<bool>,
     /// Maximum prompt length in tokens before the L0 gate rejects the request.
     /// `0` means the gate is disabled (model's `config.json` could not be parsed).
     /// Formula: `kv_cache_gb × 1 GiB / bytes_per_token(precision)`.
@@ -695,11 +784,17 @@ struct ModelRecord {
     /// The model's Jinja chat template, loaded on first successful load.
     /// Empty until `state == Ready` (callers only read it via the Ready path).
     template: Arc<str>,
+    /// What the last load learned about `template` (r092-rcA D4, R1): the chat handler's vision
+    /// pre-flight render runs only when `GenAI` is confirmed to render this same template.
+    template_facts: TemplateFacts,
     /// Tool-call dialect detected from `template` at load time.
     family: ModelFamily,
     /// Special tokens from `tokenizer_config.json`, injected into the Jinja context.
     eos_token: Arc<str>,
     bos_token: Arc<str>,
+    /// W7 (0.9.2): the model's special-token strings, for neutralising client text before the
+    /// chat template renders. Loaded with `template` (text and vision models); empty until then.
+    token_guard: Arc<crate::special_tokens::SpecialTokenGuard>,
     /// Kind resolved from `model_kinds` config at registration. Default:
     /// `TextGen`. Stable for the process lifetime — used in `ModelInfo` so the
     /// admin listing shows kind for models that have never been loaded.
@@ -752,12 +847,16 @@ struct ModelRecord {
     /// D-06: the diffusion pipeline family of an image-generation model (`model_index.json`),
     /// read at registration; `None` for other kinds. Sizes its CPU working-set charge.
     image_family: Option<image_footprint::ImageFamily>,
+    /// r092-adm item 3: how a vision model's images cost prompt tokens (its processor files),
+    /// read at registration; `None` for other kinds.
+    image_tokens: Option<image_tokens::ImageTokenRule>,
     /// Set once the "measured memory exceeds `vram_gb`" warning has fired for
     /// the current load, so it logs once per load rather than per scrape.
     gpu_over_budget_warned: std::sync::atomic::AtomicBool,
-    /// F2-S-5 (E-16): vision requests with images admitted since this model's last load. Image
-    /// tokens are not counted by the gate yet, so each was admitted on its text alone (low
-    /// confidence). Reset at every load; an atomic so the request path only needs a read lock.
+    /// F2-S-5 (E-16): vision requests with images admitted since this model's last load on an
+    /// image estimate of low confidence — since r092-adm only a model with no known image rule
+    /// (the generic fallback); a known family's images are counted by the gate. Reset at every
+    /// load; an atomic so the request path only needs a read lock.
     uncounted_image_admissions: std::sync::atomic::AtomicU64,
     /// Co-residency Slice 1: when `true`, this model is never an eviction victim
     /// (`select_eviction_victim` hard-excludes it). Set once at registration
@@ -817,6 +916,10 @@ struct ModelRecord {
     /// `None` when `config.json` is absent/unparseable/lacks the field
     /// (fail-open — same policy as [`crate::ov_embed::resolve_max_seq_len`]).
     native_context_limit: Option<usize>,
+    /// r092-stt: an STT model's accepted languages, from its files at registration
+    /// ([`crate::pipelines::stt::resolve_stt_languages`]) with their source (an English-only model
+    /// is given no language, R-1); `None` for every other kind.
+    stt_languages: Option<crate::pipelines::stt::SttLanguages>,
 }
 
 use config::is_plain_model_id;
@@ -981,6 +1084,16 @@ impl ModelRecord {
                 parser = ?parser,
                 "reasoning_parser auto-detected from the chat template"
             );
+        } else if self.template_facts.keep.think {
+            // r092-sp R1: keep-specials decode hands `<think>…</think>` through as text, so the
+            // model needs the think split even though its template does not read
+            // `enable_thinking` (Bielik v3.1's `reasoning_effort`, a v3.0 override without it).
+            self.reasoning_parser = Some(config::ReasoningParser::Qwen3);
+            tracing::info!(
+                model_id,
+                parser = ?config::ReasoningParser::Qwen3,
+                "reasoning_parser auto-detected from keep-specials decode (<think> is a special token)"
+            );
         }
     }
 
@@ -1118,11 +1231,17 @@ pub struct ChatContext {
     pub handle: EngineHandleKind,
     /// The model's Jinja chat template (for `prompt_builder::build_prompt`).
     pub template: Arc<str>,
+    /// r092-rcA R1: on a vision model, `template` is confirmed to be the one `OpenVINO GenAI`
+    /// renders (load-time check), so the chat handler may refuse a request on its own render.
+    pub template_preflight: bool,
     /// The model's tool-call dialect (for `prompt_builder::parse_tool_calls`).
     pub family: ModelFamily,
     /// Special tokens from `tokenizer_config.json`, injected into the Jinja context.
     pub eos_token: Arc<str>,
     pub bos_token: Arc<str>,
+    /// W7 (0.9.2): the model's special-token strings to neutralise in client text before
+    /// rendering; empty when `neutralize_special_tokens` is off (client text passes as sent).
+    pub token_guard: Arc<crate::special_tokens::SpecialTokenGuard>,
     /// Maximum prompt length in tokens before the L0 gate rejects the request.
     /// `0` means the gate is disabled (model's `config.json` could not be parsed).
     pub max_prompt_tokens: usize,
@@ -1131,6 +1250,9 @@ pub struct ChatContext {
     pub kv_gate_mode: &'static str,
     /// What the 400 for a too-long prompt says about the limit (E-10).
     pub gate_detail: Option<GateDetail>,
+    /// r092-adm item 3: how this vision model's images cost prompt tokens (`None`: not a vision
+    /// model). The vision admission charges them from the header dimensions.
+    pub image_tokens: Option<image_tokens::ImageTokenRule>,
     /// Raw, unclamped KV-pool token capacity — see
     /// `ModelRecord::pool_capacity_tokens`'s doc comment. Used by the
     /// concurrent-admission check, not the per-request L0 gate.
@@ -1156,6 +1278,15 @@ pub struct ChatContext {
     /// 0.9.1: the model's configured default thinking budget (`None` = none); the request's own
     /// controls override it (`crate::thinking_budget::resolve`).
     pub thinking_budget_tokens: Option<u32>,
+    /// r092-f2 U9: the prefix-caching setting the engine was built with (`None` = no such
+    /// setting), echoed in the response's `sampling.enable_prefix_caching`.
+    pub prefix_caching: Option<bool>,
+    /// r092-sp (design (c)): a request with no thinking signal (no `enable_thinking`, no
+    /// `reasoning_effort`, no budget, no configured default budget) renders with
+    /// `enable_thinking: false` — Bielik models whose template honours it.
+    pub thinking_default_off: bool,
+    /// r092-sp fix round: the model's resolved keep-specials decode (all `false` = off).
+    pub keep: crate::keep_specials::KeepDecode,
 }
 
 // ---- Public info type (for /v1/models) --------------------------------
@@ -1410,6 +1541,87 @@ fn load_footprint_bytes(delta: i64, split: LoadMemorySplit, pool_bytes: u64) -> 
             i64::try_from(w.saturating_add(pool_bytes)).unwrap_or(i64::MAX)
         }
         _ => delta,
+    }
+}
+
+/// W7 (review R3, R6): report a text or vision model's special-token guard at load. The added
+/// tokens the markup rule left out are listed at INFO (capped). With `neutralize_special_tokens`
+/// on, an empty guard — no tokenizer file, none readable, no token passing the rule, or a matcher
+/// that failed to build — means client text reaches that model's template unneutralised: a WARN
+/// and a `special_tokens_unguarded` startup warning (one per model; a later load of that model
+/// with a non-empty guard clears it, r092-f2 N2, else it stays until a restart). A partly built
+/// guard — non-empty but with a [`GuardIssue`](crate::special_tokens::GuardIssue) — raises the same
+/// code (r092-sp item 8); only a fully built guard clears it. Each
+/// [`GuardIssue`](crate::special_tokens::GuardIssue) of the guard is one WARN (N3).
+fn note_token_guard(
+    model_id: &str,
+    guard: &crate::special_tokens::SpecialTokenGuard,
+    switch_on: bool,
+) {
+    // N3: what weakened the guard, one WARN per cause (also with the switch off: the files are
+    // the same when it is turned on).
+    for issue in guard.issues() {
+        tracing::warn!(model_id, "{}", issue.warning());
+    }
+    let (skipped, skipped_total) = guard.skipped_for_log();
+    if skipped_total > 0 {
+        tracing::info!(
+            model_id,
+            skipped_total,
+            skipped = ?skipped,
+            "added tokens not neutralised in client text (word-like or one character)"
+        );
+    }
+    let partial = !guard.is_empty() && !guard.issues().is_empty();
+    if !guard.is_empty() {
+        tracing::debug!(
+            model_id,
+            special_tokens = guard.len(),
+            "special-token strings to neutralise in client text"
+        );
+        if !partial {
+            // N2: a later load that found the tokens (files fixed, model replaced) and built
+            // every matcher clears the warning an earlier load of this model left.
+            crate::startup::clear_model_warning("special_tokens_unguarded", model_id);
+            return;
+        }
+    }
+    if !switch_on {
+        return;
+    }
+    // r092-sp item 8 (f2 R2): a partly built guard (a token file unreadable, a matcher not
+    // built) raises the same code; its causes were each one WARN above.
+    let message = if partial {
+        format!(
+            "'{model_id}' has a partly built special-token guard ({} issue(s): {}): some client \
+             text may reach its chat template unneutralised",
+            guard.issues().len(),
+            guard
+                .issues()
+                .iter()
+                .map(crate::special_tokens::GuardIssue::warning)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    } else {
+        tracing::warn!(
+            model_id,
+            "no special-token strings found for this model (tokenizer files missing or \
+             unreadable); client text reaches its chat template unneutralised"
+        );
+        format!(
+            "'{model_id}' has no special-token strings to neutralise (tokenizer files missing \
+             or unreadable): client text reaches its chat template unneutralised"
+        )
+    };
+    // r092-sp R12: one warning per model, worded for this load's case — a reload whose case
+    // changed (no tokens ↔ a partial guard, other issues) replaces the earlier wording.
+    let same = crate::startup::startup_warnings()
+        .iter()
+        .any(|w| w.code == "special_tokens_unguarded" && w.message == message);
+    if !same {
+        crate::startup::clear_model_warning("special_tokens_unguarded", model_id);
+        crate::startup::push_startup_warning("special_tokens_unguarded", message);
     }
 }
 
@@ -1726,14 +1938,31 @@ impl GateFiles {
 
 /// What registering a model reads from its directory (blocking file I/O): the kind (the
 /// configured one, else detected from the files), the V5 sampling file layer (text-generating
-/// kinds only) and the native context limit.
-#[derive(Clone, Copy)]
+/// kinds only), the native context limit and an STT model's languages.
+#[derive(Clone)]
 struct RegistrationFiles {
     kind: ModelKind,
     /// `kind` is not the fallback (see [`ModelRecord::kind_known`]).
     kind_known: bool,
     file_sampling: sampling::FileSampling,
     native_context_limit: Option<usize>,
+    /// See [`ModelRecord::stt_languages`].
+    stt_languages: Option<crate::pipelines::stt::SttLanguages>,
+}
+
+/// An STT model's languages from its directory (blocking file I/O); `None` for other kinds. The
+/// model id is the directory name (ids are plain names under `models_dir`).
+fn read_stt_languages(
+    kind: ModelKind,
+    model_dir: &std::path::Path,
+) -> Option<crate::pipelines::stt::SttLanguages> {
+    (kind == ModelKind::Stt).then(|| {
+        let id = model_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        crate::pipelines::stt::resolve_stt_languages(&id, model_dir)
+    })
 }
 
 impl RegistrationFiles {
@@ -1756,6 +1985,7 @@ impl RegistrationFiles {
             kind_known,
             file_sampling,
             native_context_limit: template::read_native_context_limit(model_dir),
+            stt_languages: read_stt_languages(kind, model_dir),
         }
     }
 }
@@ -1769,10 +1999,22 @@ struct ModelFiles {
     template: String,
     /// `(eos_token, bos_token)` from `tokenizer_config.json` (empty when absent).
     special_tokens: (String, String),
+    /// W7: every special-token string of the model (text and vision models only; empty otherwise).
+    token_guard: Arc<crate::special_tokens::SpecialTokenGuard>,
     /// `generation_config.json` sampling defaults (text and vision models only).
     generation_defaults: template::GenerationDefaults,
     /// V5: the whole file layer (package, `do_sample`, penalty, stub flag).
     file_sampling: sampling::FileSampling,
+    /// r092-rcA R1: whether a vision model's `template` is confirmed to be the one `OpenVINO
+    /// GenAI` renders, and why not ([`template::genai_template_check`]); `None` for every other
+    /// kind.
+    genai_check: Option<template::GenaiTemplateCheck>,
+    /// r092-sp (design (c)): Bielik with an `enable_thinking`-aware template
+    /// ([`template::bielik_thinking_off`]).
+    thinking_default_off: bool,
+    /// r092-sp fix round: the keep-specials decode this load resolved (the same rule as the
+    /// engine factory's, from the same setting and token files).
+    keep: crate::keep_specials::KeepDecode,
 }
 
 impl ModelFiles {
@@ -1782,8 +2024,12 @@ impl ModelFiles {
         Self {
             template: template::FALLBACK_TEMPLATE.to_owned(),
             special_tokens: (String::new(), String::new()),
+            token_guard: Arc::default(),
             generation_defaults: template::GenerationDefaults::default(),
             file_sampling: sampling::FileSampling::default(),
+            genai_check: None,
+            thinking_default_off: false,
+            keep: crate::keep_specials::KeepDecode::default(),
         }
     }
 
@@ -1797,6 +2043,7 @@ impl ModelFiles {
         model_dir: &std::path::Path,
         kind: ModelKind,
         template_override: Option<&str>,
+        keep_setting: crate::keep_specials::KeepSpecialTokens,
     ) -> Self {
         let generates = matches!(kind, ModelKind::TextGen | ModelKind::Vision);
         let template = if !generates {
@@ -1804,7 +2051,7 @@ impl ModelFiles {
         } else if let Some(t) = template_override {
             t.to_owned()
         } else {
-            template::load_chat_template_with_override(model_dir, None)
+            let own = template::load_chat_template_with_override(model_dir, None)
                 .unwrap_or_else(|e| {
                     tracing::warn!(
                         model_id,
@@ -1812,18 +2059,50 @@ impl ModelFiles {
                         "no chat template found — using generic fallback (tool calling will be degraded)"
                     );
                     template::FALLBACK_TEMPLATE.to_owned()
-                })
+                });
+            // r092-sp (W8 (2)): a Bielik v3.0-family model gets the official SpeakLeash template.
+            if template::is_bielik_v30_family(model_dir, &own) {
+                tracing::info!(
+                    model_id,
+                    template = "templates/bielik.jinja",
+                    "chat template: shipped Bielik v3.0 template (SpeakLeash bielik-tools, \
+                     auto-selected for the Bielik v3.0 family; a chat_template override wins)"
+                );
+                template::BIELIK_V30_TEMPLATE.to_owned()
+            } else {
+                own
+            }
         };
         let file_sampling = if generates {
             sampling::load_file_sampling(model_dir)
         } else {
             sampling::FileSampling::default()
         };
+        // Only the vision path uses it (the chat handler's pre-flight render, r092-rcA R1).
+        let genai_check = (kind == ModelKind::Vision)
+            .then(|| template::genai_template_check(model_dir, &template));
+        let thinking_default_off = generates && template::bielik_thinking_off(model_dir, &template);
+        let keep = if generates {
+            crate::keep_specials::resolve(keep_setting, model_dir).decode()
+        } else {
+            crate::keep_specials::KeepDecode::default()
+        };
+        // W7: read even with `neutralize_special_tokens` off (the switch is applied per request,
+        // `get_chat_context`); a few KB per model.
+        let token_guard = Arc::new(if generates {
+            crate::special_tokens::SpecialTokenGuard::load(model_dir)
+        } else {
+            crate::special_tokens::SpecialTokenGuard::empty()
+        });
         Self {
             template,
             special_tokens: template::load_special_tokens(model_dir),
+            token_guard,
             generation_defaults: file_sampling.package,
             file_sampling,
+            genai_check,
+            thinking_default_off,
+            keep,
         }
     }
 }
@@ -2113,6 +2392,9 @@ pub struct ModelInfo {
     /// The KV precision decision of the last load (`None` before the first load and for models
     /// without a KV engine).
     pub kv_resolution: Option<KvResolutionInfo>,
+    /// r092-f2 U9: the prefix-caching setting the loaded engine was built with; `None` while not
+    /// loaded and for an engine without the setting (NPU, media, embedding, reranking).
+    pub prefix_caching: Option<bool>,
     /// The device-headroom cap right now (vision model on a discrete GPU), tokens, before the pool
     /// limit is applied: it can be far above `max_prompt_tokens` when the pool binds.
     pub kv_headroom_cap_tokens: Option<usize>,
@@ -2142,6 +2424,9 @@ pub struct ModelInfo {
     /// accurate even before the model's first load and survives eviction.
     /// `None` when `config.json` is absent/unparseable/lacks the field.
     pub native_context_limit: Option<usize>,
+    /// r092-stt: an STT model's accepted languages (model order), read from its files at
+    /// registration, so present before the first load; `None` for every other kind.
+    pub stt_languages: Option<Arc<[String]>>,
     /// Live KV-cache occupancy percentage (0-100), same source and same
     /// unloaded/unsupported-engine-kind caveats as
     /// [`ModelMetrics::kv_cache_usage_pct`] — surfaced here too
@@ -2164,7 +2449,9 @@ pub struct ModelInfo {
     /// when not loaded or where the OS can't measure.
     pub gpu_memory_estimate_gb: Option<f64>,
     /// F2-S-5: vision requests with images admitted since the last load without their image
-    /// tokens counted (the gate's low-confidence case); `0` for every other model.
+    /// tokens counted (the gate's low-confidence case); `0` for every other model. Since r092-adm
+    /// (item 3) every image is charged by its estimated tokens, so the chat path no longer adds to
+    /// it: the field stays (always `0` there) for clients that read it.
     pub uncounted_image_admissions: u64,
 }
 
@@ -2182,6 +2469,9 @@ struct RamGate {
     /// Live `MemAvailable`-derived headroom in GB, or `None` off the `system`
     /// domain.
     avail: Option<f64>,
+    /// The same reading before the `system_ram_budget_gb` clamp (fix round m4: a refusal names
+    /// the figures this gate used, not a second reading).
+    raw: Option<f64>,
     /// `weights + conservative KV + margin`, in GB — `None` off the `system`
     /// domain.
     needed: Option<f64>,
@@ -2571,6 +2861,9 @@ thread_local! {
     /// C7 F4: a test's `MemAvailable` for [`ModelManager::live_system_avail_gb`] on the `system`
     /// domain (per thread, so parallel tests do not see each other's); `None` = read the host.
     static TEST_LIVE_AVAIL_GB: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// r092-nf: a test's `MemTotal` for [`ModelManager::ram_ceiling_gb`] (per thread); `None` =
+    /// read the host. Keeps "can never fit" tests independent of the box running them.
+    static TEST_MEM_TOTAL_GB: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 /// D3: would the RELOAD of a resized model be admitted, once the model's own memory is freed by
@@ -3117,8 +3410,13 @@ pub struct AdmissionCheck {
     pub vram_gated: bool,
     /// *Non-protected* residents — not pinned and `evictable` (co-residency
     /// Slices 1/3) — that would be evicted (in eviction order) to admit this
-    /// model. Empty when it already fits, when gating is disabled, or when it
-    /// cannot be admitted at all (`fits == false`).
+    /// model. Empty when it already fits. With the VRAM gate off (`vram_gated == false`) the
+    /// live RAM gate alone may still fill it on the UMA `system` domain.
+    ///
+    /// When it cannot be admitted at all (`fits == false`) this is **not** what a
+    /// load would evict (a refused load evicts nothing), and it is not empty either: it is the
+    /// whole sweep the planner tried (every candidate, in order) before giving up, so a caller
+    /// can say "even after evicting all N evictable models".
     pub would_evict: Vec<String>,
     /// The subset of `would_evict` that has a request running right now. Non-empty only
     /// for a **forced** check (`force`): a non-forced load never evicts a busy model (see
@@ -3144,10 +3442,26 @@ pub struct AdmissionCheck {
     /// the resolved per-model KV target (capped by `cache_size_gb`), not the
     /// `min_kv_cache_gb` floor.
     pub ram_needed_gb: Option<f64>,
-    /// Live `MemAvailable`-derived headroom for the `system` domain, after the
-    /// OS reservation floor, before any simulated eviction. `Some` exactly when
+    /// Live `MemAvailable`-derived availability for the `system` domain (see
+    /// `ModelManager::live_system_avail_gb`: capped at `system_ram_budget_gb` when that is set),
+    /// before any simulated eviction. The OS reservation floor (`system_ram_reservation_gb`)
+    /// is **not** subtracted here: the gate admits when
+    /// `ram_avail_gb - ram_needed_gb >= floor`. `Some` exactly when
     /// [`Self::ram_needed_gb`] is.
     pub ram_avail_gb: Option<f64>,
+    /// [`Self::ram_avail_gb`]'s reading before the `system_ram_budget_gb` clamp, for the
+    /// refusal text (fix round m4). Not on the wire.
+    pub(crate) ram_raw_gb: Option<f64>,
+    /// The model's memory domain (`"system"` for the shared UMA / CPU domain, else the discrete
+    /// GPU's device name), so a client attributes a refusal without inferring it (r092-adm).
+    pub domain: String,
+    /// When `fits == false`: what refuses, by stable name (r092-adm item 1). One or more of
+    /// `device_headroom`; `busy` (see [`Self::blocked_by_busy`]); `eviction_grace` (models
+    /// protected only by their eviction-grace window would make room: retry later); the memory
+    /// budget's source — `domain_budgets`, `total_vram_gb`, `device_memory` (the figure the
+    /// device reports) or `system_memory` (total RAM minus the reservation); and the live RAM
+    /// gate's limit — `system_ram_budget_gb` or `live_free_memory`. Empty when it fits.
+    pub refused_by: Vec<String>,
     /// `true` if the model is already `Ready` — the check is moot (it is
     /// resident now), reported as `fits` with no eviction.
     pub already_loaded: bool,
@@ -3170,6 +3484,7 @@ impl AdmissionCheck {
         ram_needed_gb: Option<f64>,
         ram_avail_gb: Option<f64>,
         already_loaded: bool,
+        domain: &str,
     ) -> Self {
         Self {
             fits: true,
@@ -3181,6 +3496,9 @@ impl AdmissionCheck {
             blocked_by_busy: Vec::new(),
             ram_needed_gb,
             ram_avail_gb,
+            ram_raw_gb: None,
+            domain: domain.to_owned(),
+            refused_by: Vec::new(),
             already_loaded,
             headroom_refusal: None,
             headroom_not_previewed: None,
@@ -4173,6 +4491,33 @@ fn fits_projected(
     }
 }
 
+/// LFO P6c: at registration, a GPU/NPU model with `vram_gb: 0.0` on a domain that has a memory
+/// budget (`domain_budget_gb > 0`) logs one WARN naming the model: it books nothing against that
+/// budget (it is ungated), which is what `--print-default-model`'s `vram_gb: 0.0` produces when
+/// pasted unedited. No behaviour change. `true` when it warned.
+fn warn_if_vram_ungated(
+    model_id: &str,
+    vram_gb: f64,
+    device: &str,
+    domain: &str,
+    domain_budget_gb: Option<f64>,
+) -> bool {
+    let accelerator = device.starts_with("GPU") || device.starts_with("NPU");
+    let gated_domain = domain_budget_gb.is_some_and(|total| total > 0.0);
+    if !(accelerator && gated_domain && vram_gb <= 0.0) {
+        return false;
+    }
+    tracing::warn!(
+        model_id,
+        device,
+        domain,
+        "model has vram_gb 0.0 on a memory-budgeted domain: it is not VRAM-gated (a load books \
+         nothing against the budget, so admission cannot protect other models from it) - set its \
+         real footprint in config.json"
+    );
+    true
+}
+
 fn apply_dgpu_size_ceiling(
     pref: &mut Vec<DeviceTier>,
     vram_estimate: f64,
@@ -4426,6 +4771,8 @@ fn assemble_domain_budgets(
                 .unwrap_or(0.0)
         }
     };
+    // (`budget_source` names which branch above set a domain's total, for refusal text; it
+    // follows the same precedence and is pinned to it by a test.)
 
     let mut budgets: HashMap<String, f64> = inventory
         .domains()
@@ -4442,6 +4789,211 @@ fn assemble_domain_budgets(
         .or_insert_with(|| derived(inference_domain));
 
     budgets.into_iter().collect()
+}
+
+/// Which configuration set a memory domain's admission budget (r092-adm item 1): the refusal
+/// text names it, so "can never fit" reads as a configured cap or a device figure, not as a
+/// hardware limit. One variant per branch of [`assemble_domain_budgets`], in its precedence.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BudgetSource {
+    /// An explicit `domain_budgets[domain]` entry.
+    DomainBudgets,
+    /// `total_vram_gb` (the inference domain), as configured.
+    TotalVramGb,
+    /// `total_vram_gb` was larger than the inference device reports and was capped to it.
+    CappedToDevice {
+        /// The configured `total_vram_gb`.
+        configured_gb: f64,
+    },
+    /// The memory the (discrete GPU) device reports: `total_vram_gb` is `0.0` on the inference
+    /// domain, or this is a secondary discrete GPU.
+    DeviceReported,
+    /// The shared `system` domain: `MemTotal` minus `system_ram_reservation_gb` (or the OS
+    /// default reservation).
+    SystemDerived,
+}
+
+impl BudgetSource {
+    /// The stable name of this limit in logs and `/check`'s `refused_by` (r092-adm item 1).
+    pub(crate) fn key(&self) -> &'static str {
+        match self {
+            Self::DomainBudgets => "domain_budgets",
+            Self::TotalVramGb => "total_vram_gb",
+            Self::CappedToDevice { .. } | Self::DeviceReported => "device_memory",
+            Self::SystemDerived => "system_memory",
+        }
+    }
+}
+
+/// The phrase of the eviction-grace refusal (`ModelManager::grace_window_refusal`) that carries
+/// its wait in whole seconds; [`grace_retry_after_secs`] reads it back.
+const GRACE_WAIT_PHRASE: &str = "eviction grace window) and become evictable in ";
+
+/// X3 (r092-adm item 5): the `Retry-After` seconds of an `InsufficientMemory` refusal made while
+/// the models that would make room are inside their eviction-grace window — the seconds until
+/// the window ends, rounded up, at least 1 — or `None` for any other memory refusal (those do
+/// not resolve by waiting). Read from the message `grace_window_refusal` writes (one place
+/// builds it, the test below pins the round trip), so the error type and every match on it stay
+/// as they are.
+#[must_use]
+pub fn grace_retry_after_secs(msg: &str) -> Option<u64> {
+    let rest = &msg[msg.find(GRACE_WAIT_PHRASE)? + GRACE_WAIT_PHRASE.len()..];
+    let secs: u64 = rest.split(' ').next()?.parse().ok()?;
+    Some(secs.max(1))
+}
+
+/// The figures of a load's up-front "can it ever fit" check (`ModelManager::upfront_refusal`).
+#[derive(Debug, Clone, Copy)]
+struct UpfrontNeed {
+    weight_gb: f64,
+    /// Weights + min KV + margin: the tracked-VRAM need.
+    total_minimum: f64,
+    min_kv: f64,
+    margin: f64,
+    /// The conservative KV the live RAM gate charges.
+    kv_need: f64,
+    /// Weights + `kv_need` + margin: the live RAM gate's need.
+    live_need: f64,
+    kv_target_gb: f64,
+    /// The OS reservation the RAM gate keeps free.
+    ram_floor: f64,
+}
+
+/// Why `ModelManager::upfront_refusal` refused (W3 answers only [`Self::NeverFits`] early).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpfrontKind {
+    /// Busy models hold the room (D3): retry, or force.
+    Busy,
+    /// Models inside their eviction-grace window hold the room: retry later.
+    Grace,
+    /// It can never fit: no eviction makes room, even with the most memory this box could ever
+    /// offer the domain (its configured budget, or for system RAM `MemTotal` capped by
+    /// `system_ram_budget_gb`).
+    NeverFits,
+    /// r092-nf: only the **live** free system memory refuses it — memory held outside this
+    /// server's models (another process) can free up, so the refusal is transient
+    /// ([`LIVE_SHORT_PHRASE`], `Retry-After`), not "never". The load still refuses up front, and
+    /// an on-demand request gets it at once (W3, owner O1).
+    LiveShort,
+}
+
+/// r092-nf: the verdict clause of the up-front system-memory refusal made only on **live** free
+/// memory (the box's static ceiling would admit the load), with its fixed neighbours (review m4:
+/// the leading " — " after "free for the OS" and the whole tail up to the limit clause), so a
+/// stray mention of "does not fit now" elsewhere cannot match. [`live_memory_refusal`] reads it
+/// back: the 503 carries `Retry-After` and the on-demand replay treats it as transient. Kept on
+/// one source line; no other source text in `src/model_manager` or `src/handlers` contains it
+/// (pinned by a test; tests use this const).
+pub(crate) const LIVE_SHORT_PHRASE: &str = " — this load does not fit now: not enough system memory is free now — retry later, nothing was evicted";
+
+/// r092-nf: whether an `InsufficientMemory` message is the transient live-free-memory refusal
+/// ([`LIVE_SHORT_PHRASE`]): retrying once memory is freed can succeed. Read from the message
+/// like [`grace_retry_after_secs`], so the error type and every match on it stay as they are.
+#[must_use]
+pub fn live_memory_refusal(msg: &str) -> bool {
+    msg.contains(LIVE_SHORT_PHRASE)
+}
+
+/// One limit that refused a load (r092-adm item 1): its stable name (a config key, or
+/// `live_free_memory` / `device_memory` / `system_memory`), its figure, what is available
+/// against it, and the clause the refusal message ends with.
+#[derive(Debug, Clone)]
+pub(crate) struct MemLimit {
+    /// The stable name, as in [`BudgetSource::key`] or the RAM gate's two.
+    pub key: &'static str,
+    /// The limit's figure, GB.
+    pub limit_gb: f64,
+    /// What is available against it now, GB (free budget, or live available RAM).
+    pub avail_gb: f64,
+    /// The clause for the message.
+    pub text: String,
+}
+
+/// [`BudgetSource`] for `domain` — the same precedence as [`assemble_domain_budgets`]; pure.
+pub(crate) fn budget_source(
+    config: &Config,
+    inventory: &DeviceInventory,
+    inference_domain: &str,
+    domain: &str,
+) -> BudgetSource {
+    if config.domain_budgets.contains_key(domain) {
+        BudgetSource::DomainBudgets
+    } else if domain == inference_domain {
+        if inference_dgpu_reported_gb(config, inventory, domain).is_some() {
+            return BudgetSource::DeviceReported;
+        }
+        let reported = inventory
+            .get(&config.device)
+            .and_then(|d| d.total_mem_gb)
+            .filter(|g| g.is_finite() && *g > 0.0);
+        match reported {
+            Some(cap) if config.total_vram_gb > 0.0 && config.total_vram_gb > cap => {
+                BudgetSource::CappedToDevice {
+                    configured_gb: config.total_vram_gb,
+                }
+            }
+            _ => BudgetSource::TotalVramGb,
+        }
+    } else if domain == DOMAIN_SYSTEM {
+        BudgetSource::SystemDerived
+    } else {
+        BudgetSource::DeviceReported
+    }
+}
+
+/// "limited by `total_vram_gb` = 16.0 GB (11.2 GB of it booked by loaded models now)": the
+/// configured cap or device figure that sets a memory domain's budget, with what is booked in
+/// it, for a refusal message (r092-adm item 1). `total_gb`/`booked_gb` from the tracker.
+pub(crate) fn vram_limit_text(
+    source: &BudgetSource,
+    domain: &str,
+    total_gb: f64,
+    booked_gb: f64,
+    reservation_gb: f64,
+) -> String {
+    let what = match source {
+        BudgetSource::DomainBudgets => {
+            format!("`domain_budgets[\"{domain}\"]` = {total_gb:.1} GB")
+        }
+        BudgetSource::TotalVramGb => format!("`total_vram_gb` = {total_gb:.1} GB"),
+        BudgetSource::CappedToDevice { configured_gb } => format!(
+            "the memory {domain} reports, {total_gb:.1} GB (`total_vram_gb` = {configured_gb:.1} \
+             GB is larger and is capped to it)"
+        ),
+        BudgetSource::DeviceReported => format!(
+            "the memory {domain} reports, {total_gb:.1} GB (set `domain_budgets[\"{domain}\"]` \
+             to change it)"
+        ),
+        BudgetSource::SystemDerived => format!(
+            "the system-memory budget, {total_gb:.1} GB (total RAM minus \
+             `system_ram_reservation_gb` = {reservation_gb:.1} GB)"
+        ),
+    };
+    // `abs`: a tracker sum of nothing can be -0.0, which would print as "-0.0".
+    let booked_gb = booked_gb.max(0.0).abs();
+    format!("limited by {what}; {booked_gb:.1} GB of it is booked by loaded models now")
+}
+
+/// "limited by `system_ram_budget_gb` = 17.0 GB (the system has 26.7 GB available now)": which
+/// limit the live system-RAM gate hit, with both figures (r092-adm item 1). `raw_gb`: what the
+/// gate reads before the budget cap; `best_gb`: the most the gate could see after every
+/// eviction it may make (already capped). The budget is the limit when it clamped that figure,
+/// i.e. raising it would admit more; otherwise live free memory is.
+pub(crate) fn ram_limit_text(raw_gb: f64, budget_gb: Option<f64>, best_gb: f64) -> String {
+    match budget_gb {
+        Some(b) if best_gb >= b - 1e-6 => format!(
+            "limited by `system_ram_budget_gb` = {b:.1} GB (the system has {raw_gb:.1} GB \
+             available now)"
+        ),
+        Some(b) => format!(
+            "limited by live free memory: the system has {raw_gb:.1} GB available now \
+             (`system_ram_budget_gb` = {b:.1} GB is not the limit)"
+        ),
+        None => format!(
+            "limited by live free memory: the system has {raw_gb:.1} GB available now \
+             (`system_ram_budget_gb` is not set)"
+        ),
+    }
 }
 
 /// The inference domain's budget when it is a **discrete GPU** and `total_vram_gb` is `0.0`:
@@ -4611,6 +5163,7 @@ impl ModelManager {
             model_kinds: std::sync::RwLock::new(model_kinds),
             concurrent_streams: std::sync::RwLock::new(HashMap::new()),
             prefix_caching_overrides: std::sync::RwLock::new(HashMap::new()),
+            prefix_caching_built: std::sync::RwLock::new(HashMap::new()),
             max_prompt_len_hints: std::sync::RwLock::new(HashMap::new()),
             min_response_len_hints: std::sync::RwLock::new(HashMap::new()),
             draft_hints: std::sync::RwLock::new(HashMap::new()),
@@ -4625,6 +5178,7 @@ impl ModelManager {
             kv_blocks_hints: std::sync::RwLock::new(HashMap::new()),
             kv_warmup: config.kv_warmup,
             kv_precision_overrides: std::sync::RwLock::new(HashMap::new()),
+            keep_specials_hints: std::sync::RwLock::new(HashMap::new()),
         };
         let probe = crate::gpu_memory::LinuxFdinfoProbe::new()
             .map(|p| Arc::new(p) as Arc<dyn crate::gpu_memory::VramProbe>);
@@ -4765,6 +5319,13 @@ impl ModelManager {
             &HashMap::new(),
         )?;
         let domain = resolve_device_domain(&resolved_device, &self.inventory);
+        warn_if_vram_ungated(
+            model_id,
+            entry.vram_gb,
+            &resolved_device,
+            &domain,
+            self.vram.read().ok().map(|v| v.domain_gb(&domain).0),
+        );
         // Speculative decoding: fail fast at registration (add_model /
         // reload_config paths) rather than only discovering a bad pairing on
         // the model's next load. `load_model_with_overrides` re-validates at
@@ -4798,13 +5359,16 @@ impl ModelManager {
             headroom: None,
             last_headroom_spec: None,
             kv_resolution: None,
+            prefix_caching: None,
             max_prompt_tokens: 0,
             pool_capacity_tokens: 0,
             max_concurrent_streams: 0,
             template: Arc::from(""),
+            template_facts: TemplateFacts::default(),
             family: ModelFamily::Default,
             eos_token: Arc::from(""),
             bos_token: Arc::from(""),
+            token_guard: Arc::default(),
             configured_kind: resolved_kind,
             certain_kind: files.kind_known.then_some(resolved_kind),
             last_kind: None,
@@ -4816,6 +5380,9 @@ impl ModelManager {
             cpu_resident: (None, 0),
             image_family: (resolved_kind == ModelKind::ImageGen).then(|| {
                 image_footprint::ImageFamily::detect(&self.config.models_dir.join(model_id))
+            }),
+            image_tokens: (resolved_kind == ModelKind::Vision).then(|| {
+                image_tokens::ImageTokenRule::from_model_dir(&self.config.models_dir.join(model_id))
             }),
             gpu_over_budget_warned: std::sync::atomic::AtomicBool::new(false),
             uncounted_image_admissions: std::sync::atomic::AtomicU64::new(0),
@@ -4833,6 +5400,7 @@ impl ModelManager {
             thinking_budget_tokens: entry.policy.thinking_budget_tokens,
             file_sampling: files.file_sampling,
             native_context_limit: files.native_context_limit,
+            stt_languages: files.stt_languages,
         })
     }
 
@@ -5298,6 +5866,8 @@ impl ModelManager {
             model_id,
             normalized_kv_override(merged.policy.kv_cache_precision.as_deref()),
         );
+        self.factory
+            .register_keep_specials_hint(model_id, merged.policy.keep_special_tokens);
         self.factory
             .register_max_prompt_len_hint(model_id, merged.policy.max_prompt_len);
         self.factory
@@ -6341,6 +6911,8 @@ impl ModelManager {
             factory.register_kind_hint(model_id, kind);
             let image_family = (kind == ModelKind::ImageGen)
                 .then(|| image_footprint::ImageFamily::detect(&model_dir));
+            let image_tokens = (kind == ModelKind::Vision)
+                .then(|| image_tokens::ImageTokenRule::from_model_dir(&model_dir));
             let device = resolve_model_device(
                 model_id,
                 vram_estimate,
@@ -6352,6 +6924,13 @@ impl ModelManager {
                 &projected,
             )?;
             let domain = resolve_device_domain(&device, &inventory);
+            warn_if_vram_ungated(
+                model_id,
+                vram_estimate,
+                &device,
+                &domain,
+                domain_total.get(&domain).copied(),
+            );
             // T5/F4: reserve an immovable model's footprint in its domain so the
             // models placed after it route around the space it permanently holds.
             // Evictable models do NOT reserve — eviction reclaims them at load, so
@@ -6383,13 +6962,16 @@ impl ModelManager {
                     headroom: None,
                     last_headroom_spec: None,
                     kv_resolution: None,
+                    prefix_caching: None,
                     max_prompt_tokens: 0,
                     pool_capacity_tokens: 0,
                     max_concurrent_streams: 0,
                     template: Arc::from(""),
+                    template_facts: TemplateFacts::default(),
                     family: ModelFamily::Default,
                     eos_token: Arc::from(""),
                     bos_token: Arc::from(""),
+                    token_guard: Arc::default(),
                     configured_kind: kind,
                     certain_kind: kind_known.then_some(kind),
                     last_kind: None,
@@ -6400,6 +6982,7 @@ impl ModelManager {
                     learned_weight_gb: None,
                     cpu_resident: (None, 0),
                     image_family,
+                    image_tokens,
                     gpu_over_budget_warned: std::sync::atomic::AtomicBool::new(false),
                     uncounted_image_admissions: std::sync::atomic::AtomicU64::new(0),
                     pending_load: None,
@@ -6421,6 +7004,7 @@ impl ModelManager {
                         sampling::FileSampling::default()
                     },
                     native_context_limit: template::read_native_context_limit(&model_dir),
+                    stt_languages: read_stt_languages(kind, &model_dir),
                 },
             );
         }
@@ -6828,7 +7412,8 @@ impl ModelManager {
     ) -> std::result::Result<engine::TokenizerHandle, ModelError> {
         let wrong = |kind: ModelKind| {
             ModelError::WrongKind(format!(
-                "model '{model_id}' is a {kind:?} model - this endpoint serves text-generation and vision models only"
+                "model '{model_id}' is {} model - this endpoint serves text-generation and vision models only",
+                kind.client_words_with_article()
             ))
         };
         self.refuse_kind_before_load(
@@ -6863,9 +7448,15 @@ impl ModelManager {
         &self,
         model_id: &str,
     ) -> std::result::Result<(EngineHandle, usize), ModelError> {
+        // r092-rcA W2/R10: the refusal names the kind in the words chat's refusal uses and the
+        // route that serves it. An NPU text model (kind `TextGen`) is refused below, with its
+        // own message.
         let wrong = |kind: ModelKind| {
             ModelError::WrongKind(format!(
-                "model '{model_id}' is a {kind:?} model — this endpoint serves text-generation models only"
+                "model '{model_id}' is {} model — this endpoint serves text-generation models \
+                 only; use POST {}",
+                kind.client_words_with_article(),
+                kind.serving_route()
             ))
         };
         self.refuse_kind_before_load(model_id, |k| k == ModelKind::TextGen, &wrong)?;
@@ -6878,9 +7469,13 @@ impl ModelManager {
         match ctx.handle {
             EngineHandleKind::TextGen(handle) => Ok((handle, ctx.max_prompt_tokens)),
             // NpuTextGen uses LLMPipeline which has no standalone tokenize call
-            // in the current bridge — reject for /tokenize and /v1/completions.
-            EngineHandleKind::NpuTextGen(_)
-            | EngineHandleKind::Vision(_)
+            // in the current bridge — reject for /v1/completions.
+            EngineHandleKind::NpuTextGen(_) => Err(ModelError::WrongKind(format!(
+                "model '{model_id}' is a text-generation model on the NPU — this endpoint is not \
+                 served for NPU models; use POST {}",
+                ModelKind::TextGen.serving_route()
+            ))),
+            EngineHandleKind::Vision(_)
             | EngineHandleKind::Embedding(_)
             | EngineHandleKind::Stt(_)
             | EngineHandleKind::Tts(_)
@@ -6960,7 +7555,8 @@ impl ModelManager {
     ) -> std::result::Result<crate::embed_engine::EmbeddingHandle, ModelError> {
         let wrong = |kind: ModelKind| {
             ModelError::WrongKind(format!(
-                "model '{model_id}' is a {kind:?} model — /v1/embeddings serves embedding models only"
+                "model '{model_id}' is {} model — /v1/embeddings serves embedding models only",
+                kind.client_words_with_article()
             ))
         };
         self.refuse_kind_before_load(model_id, |k| k == ModelKind::Embedding, &wrong)?;
@@ -6995,7 +7591,8 @@ impl ModelManager {
     ) -> std::result::Result<crate::pipelines::stt::SttHandle, ModelError> {
         let wrong = |kind: ModelKind| {
             ModelError::WrongKind(format!(
-                "model '{model_id}' is a {kind:?} model — the speech-to-text routes (/v1/audio/transcriptions, /v1/audio/translations) serve STT models only"
+                "model '{model_id}' is {} model — the speech-to-text routes (/v1/audio/transcriptions, /v1/audio/translations) serve STT models only",
+                kind.client_words_with_article()
             ))
         };
         self.refuse_kind_before_load(model_id, |k| k == ModelKind::Stt, &wrong)?;
@@ -7027,7 +7624,8 @@ impl ModelManager {
     ) -> std::result::Result<crate::pipelines::tts::TtsHandle, ModelError> {
         let wrong = |kind: ModelKind| {
             ModelError::WrongKind(format!(
-                "model '{model_id}' is a {kind:?} model — /v1/audio/speech serves TTS models only"
+                "model '{model_id}' is {} model — /v1/audio/speech serves TTS models only",
+                kind.client_words_with_article()
             ))
         };
         self.refuse_kind_before_load(model_id, |k| k == ModelKind::Tts, &wrong)?;
@@ -7085,7 +7683,8 @@ impl ModelManager {
     ) -> std::result::Result<crate::pipelines::image::ImageHandle, ModelError> {
         let wrong = |kind: ModelKind| {
             ModelError::WrongKind(format!(
-                "model '{model_id}' is a {kind:?} model — /v1/images/generations serves image models only"
+                "model '{model_id}' is {} model — /v1/images/generations serves image models only",
+                kind.client_words_with_article()
             ))
         };
         self.refuse_kind_before_load(model_id, |k| k == ModelKind::ImageGen, &wrong)?;
@@ -7134,7 +7733,8 @@ impl ModelManager {
     ) -> std::result::Result<crate::rerank_engine::RerankingHandle, ModelError> {
         let wrong = |kind: ModelKind| {
             ModelError::WrongKind(format!(
-                "model '{model_id}' is a {kind:?} model — /v1/rerank serves reranking models only"
+                "model '{model_id}' is {} model — /v1/rerank serves reranking models only",
+                kind.client_words_with_article()
             ))
         };
         self.refuse_kind_before_load(model_id, |k| k == ModelKind::Reranking, &wrong)?;
@@ -7287,11 +7887,22 @@ impl ModelManager {
                             ChatContext {
                                 handle: h,
                                 template: Arc::clone(&r.template),
+                                // An override is always skipped (the documented rule), even one
+                                // whose text equals the rt_info template.
+                                template_preflight: !r.template_facts.overridden
+                                    && r.template_facts.genai_same,
                                 family: r.family,
                                 eos_token: Arc::clone(&r.eos_token),
                                 bos_token: Arc::clone(&r.bos_token),
+                                // W7: the switch off hands an empty guard (client text as sent).
+                                token_guard: if self.config.neutralize_special_tokens {
+                                    Arc::clone(&r.token_guard)
+                                } else {
+                                    Arc::default()
+                                },
                                 max_prompt_tokens: r.max_prompt_tokens,
                                 kv_gate_mode: r.kv_gate_mode,
+                                image_tokens: r.image_tokens,
                                 gate_detail: r.kv_gate_detail.clone(),
                                 pool_capacity_tokens: r.pool_capacity_tokens,
                                 max_concurrent_streams: r.max_concurrent_streams,
@@ -7299,6 +7910,9 @@ impl ModelManager {
                                 generation_defaults: r.generation_defaults,
                                 sampling: r.sampling_profile(),
                                 thinking_budget_tokens: r.thinking_budget_tokens,
+                                prefix_caching: r.prefix_caching,
+                                thinking_default_off: r.template_facts.thinking_default_off,
+                                keep: r.template_facts.keep,
                             },
                             r.headroom.clone(),
                         ))
@@ -7313,6 +7927,34 @@ impl ModelManager {
                 }
                 ModelState::Evicting => Err(ModelError::Evicting),
             },
+        }
+    }
+
+    /// Tests: give a loaded model `template` and what its load would have learned about it.
+    #[cfg(test)]
+    pub(crate) fn set_chat_template_for_test(
+        &self,
+        model_id: &str,
+        template: &str,
+        facts: TemplateFacts,
+    ) {
+        let mut guard = self.write_models("test: set chat template");
+        if let Some(r) = guard.get_mut(model_id) {
+            r.template = Arc::from(template);
+            r.template_facts = facts;
+        }
+    }
+
+    /// Tests: give a loaded model the special-token `guard` its load would have read (W7).
+    #[cfg(test)]
+    pub(crate) fn set_token_guard_for_test(
+        &self,
+        model_id: &str,
+        guard: crate::special_tokens::SpecialTokenGuard,
+    ) {
+        let mut models = self.write_models("test: set token guard");
+        if let Some(r) = models.get_mut(model_id) {
+            r.token_guard = Arc::new(guard);
         }
     }
 
@@ -7781,6 +8423,11 @@ impl ModelManager {
         self.factory.register_kv_precision_hint(
             model_id,
             normalized_kv_override(entry.and_then(|e| e.policy.kv_cache_precision.as_deref())),
+        );
+        // r092-sp: the per-model keep-specials setting (`"auto"` when the entry is absent).
+        self.factory.register_keep_specials_hint(
+            model_id,
+            entry.map_or_else(Default::default, |e| e.policy.keep_special_tokens),
         );
     }
 
@@ -8407,6 +9054,8 @@ impl ModelManager {
             let _in_flight = in_flight;
             if let Err(e) = mm.load_model(&id).await {
                 tracing::warn!(model = %id, error = %e, "on-demand load failed");
+                // W3: nobody holds this error; a waiter that saw it already marked it seen.
+                mm.mark_failure_unwatched(&id);
             }
         });
         OnDemandLoad::Loading
@@ -8538,6 +9187,15 @@ impl ModelManager {
         }
         self.effective_entry(id)
             .and_then(|e| e.kind.and_then(|k| ModelKind::from_label(&k)))
+    }
+
+    /// r092-stt: the languages STT model `model_id` accepts (read from its files at
+    /// registration, so known before its first load); `None` for an unknown or non-STT model.
+    #[must_use]
+    pub fn stt_languages(&self, model_id: &str) -> Option<crate::pipelines::stt::SttLanguages> {
+        self.read_models("stt_languages")
+            .get(model_id)
+            .and_then(|r| r.stt_languages.clone())
     }
 
     /// D4: declared `ModelPolicy::capabilities` for `id` — the dynamic
@@ -8733,6 +9391,24 @@ impl ModelManager {
                 source: "requested",
                 reason: None,
                 loading: false,
+            };
+        }
+        // r092-adm item 9: the requested model is already being loaded (another session, an
+        // on-demand request, `rv load`): wait for that load. The admission dry-run below counts
+        // the loading model's own reservation against a second copy, so on a tight box it said
+        // "does not fit" and the session got `substituted` / `not_resident_no_headroom` naming
+        // the very model being loaded, with no load watcher.
+        // Fix round m8: not a load past its `load_timeout_secs` (booked as stalled) — that one is
+        // not awaited; the resolver substitutes as before.
+        if let Some(id) = requested
+            && self.is_loading(id)
+            && self.overdue_load(id).is_none()
+        {
+            return RealtimeResolution {
+                model_id: id.to_owned(),
+                source: "requested",
+                reason: None,
+                loading: true,
             };
         }
 
@@ -9106,11 +9782,12 @@ impl ModelManager {
     /// Returns a snapshot of all known models and their current states.
     ///
     /// Used by `GET /v1/models` (`OpenAI`: list available models) and the
-    /// admin `GET /v1/admin/models` endpoint.
+    /// admin `GET /v1/admin/models` endpoint. In listing order
+    /// ([`sort_for_listing`]: chat models first, then by id), not the registry's hash order.
     #[must_use]
     pub fn list_models(&self) -> Vec<ModelInfo> {
         let guard = self.read_models("list_models");
-        guard
+        let mut models = guard
             .iter()
             .map(|(id, r)| {
                 let live = (r.state == ModelState::Ready)
@@ -9151,6 +9828,7 @@ impl ModelManager {
                     kv_clamped_by: r.kv_clamped_by,
                     kv_pool_blocks: r.kv_pool_blocks,
                     kv_resolution: r.kv_resolution.clone(),
+                    prefix_caching: r.prefix_caching,
                     kv_headroom_cap_tokens: r
                         .headroom
                         .as_ref()
@@ -9175,6 +9853,7 @@ impl ModelManager {
                     kv_gate_mode: r.kv_gate_mode,
                     kv_gate_clamped_by: r.kv_gate_clamped_by,
                     native_context_limit: r.native_context_limit,
+                    stt_languages: r.stt_languages.as_ref().map(|l| Arc::clone(&l.codes)),
                     kv_cache_usage_pct: live.map_or(0.0, ManagedEngine::cache_usage_pct),
                     kv_cache_usage_supported: live
                         .is_some_and(ManagedEngine::cache_usage_supported),
@@ -9188,7 +9867,10 @@ impl ModelManager {
                         .load(std::sync::atomic::Ordering::Relaxed),
                 }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        drop(guard);
+        sort_for_listing(&mut models);
+        models
     }
 
     /// Reads whether `model_id` is currently flagged for sustained KV
@@ -11132,10 +11814,11 @@ impl ModelManager {
         let (model_dir, ratchet_dir, gate, kv_gb) = self.gate_files_args(model_id, commit);
         let template_override = commit.template_override.clone();
         let id = model_id.to_owned();
+        let keep = self.factory.keep_specials_setting(model_id);
         tokio::task::spawn_blocking(move || {
             (
                 GateFiles::read(&model_dir, ratchet_dir.as_deref(), gate.as_ref(), kv_gb),
-                ModelFiles::read(&id, &model_dir, kind, template_override.as_deref()),
+                ModelFiles::read(&id, &model_dir, kind, template_override.as_deref(), keep),
             )
         })
         .await
@@ -11167,6 +11850,7 @@ impl ModelManager {
                 &model_dir,
                 kind,
                 commit.template_override.as_deref(),
+                self.factory.keep_specials_setting(model_id),
             ),
         )
     }
@@ -11209,7 +11893,7 @@ impl ModelManager {
             max_num_seqs,
             gate,
             kv_plan,
-            template_override: _,
+            template_override,
         } = commit;
         let load_duration_secs = started.elapsed().as_secs_f64();
         match result {
@@ -11225,8 +11909,12 @@ impl ModelManager {
                 let ModelFiles {
                     template,
                     special_tokens: (eos_token, bos_token),
+                    token_guard,
                     generation_defaults,
                     file_sampling,
+                    genai_check,
+                    thinking_default_off,
+                    keep,
                 } = model_files;
                 let family = ModelFamily::detect(&template);
                 // The post-load device-memory reading (a /proc fdinfo scan) is taken before the
@@ -11281,6 +11969,15 @@ impl ModelManager {
                 record.handle = Some(handle);
                 record.thread = Some(thread);
                 record.template = Arc::from(template);
+                record.template_facts = TemplateFacts {
+                    overridden: template_override.is_some(),
+                    genai_same: genai_check.is_some_and(template::GenaiTemplateCheck::confirmed),
+                    thinking_default_off,
+                    keep,
+                };
+                if let Some(check) = genai_check {
+                    log_template_preflight(model_id, template_override.is_some(), check);
+                }
                 record.family = family;
                 // Auto-detect reasoning parser from the template when not set
                 // explicitly in config (gap-2): a harmony (`<|channel|>`) template is
@@ -11290,6 +11987,14 @@ impl ModelManager {
                 record.auto_detect_reasoning_parser(model_id, family);
                 record.eos_token = Arc::from(eos_token.as_str());
                 record.bos_token = Arc::from(bos_token.as_str());
+                if matches!(kind, ModelKind::TextGen | ModelKind::Vision) {
+                    note_token_guard(
+                        model_id,
+                        &token_guard,
+                        self.config.neutralize_special_tokens,
+                    );
+                }
+                record.token_guard = token_guard;
                 record.generation_defaults = generation_defaults;
                 record.file_sampling = file_sampling;
                 if matches!(kind, ModelKind::TextGen | ModelKind::Vision) {
@@ -11313,6 +12018,7 @@ impl ModelManager {
                     .uncounted_image_admissions
                     .store(0, std::sync::atomic::Ordering::Relaxed);
                 record.kv_resolution = gate.inputs.as_ref().map(KvResolutionInfo::from_inputs);
+                record.prefix_caching = self.factory.prefix_caching_built(model_id);
                 record.max_concurrent_streams = max_num_seqs;
                 record.state = ModelState::Ready;
                 record.last_used = Instant::now();
@@ -11595,16 +12301,28 @@ impl ModelManager {
     /// yet ([`cpu_outstanding_gb`](Self::cpu_outstanding_gb)): `MemAvailable` counts their
     /// mapped weights as available until the first request copies them into anonymous memory.
     fn live_system_avail_gb(&self, domain: &str) -> Option<f64> {
+        self.live_system_reading(domain).map(|(_, gated)| gated)
+    }
+
+    /// [`Self::live_system_avail_gb`] with the figure before the `system_ram_budget_gb` cap:
+    /// `(raw, gated)`, `gated = min(raw, budget)`. The refusal text names which one limits
+    /// (r092-adm item 1). A test's [`TEST_LIVE_AVAIL_GB`] plays `raw` (no page-pool credit).
+    fn live_system_reading(&self, domain: &str) -> Option<(f64, f64)> {
         if domain != DOMAIN_SYSTEM {
             return None;
         }
         #[cfg(test)]
         if let Some(avail) = TEST_LIVE_AVAIL_GB.with(std::cell::Cell::get) {
-            return Some(avail);
+            return Some((
+                avail,
+                self.config
+                    .system_ram_budget_gb
+                    .map_or(avail, |b| avail.min(b)),
+            ));
         }
         let avail = os_memory::available_ram_gb()? - self.cpu_outstanding_gb();
         let Some(budget) = self.config.system_ram_budget_gb else {
-            return Some(avail);
+            return Some((avail, avail));
         };
         // The raw credit is "memory no standard counter explains", which
         // includes the GPU pages backing models this server has ALREADY
@@ -11618,7 +12336,100 @@ impl ModelManager {
             .read()
             .map_or(0.0, |v| v.domain_gb(DOMAIN_SYSTEM).1);
         let credit = (os_memory::reclaimable_gpu_cache_gb().unwrap_or(0.0) - tracked_used).max(0.0);
-        Some((avail + credit).min(budget))
+        Some((avail + credit, (avail + credit).min(budget)))
+    }
+
+    /// r092-adm item 1: the live system-RAM gate's limit for a refusal on `domain`
+    /// ([`ram_limit_text`]), `best_gb` being the most that gate could see after the evictions the
+    /// refusal considered. `None` off the gated `system` domain or with no reading.
+    /// `raw` is the reading the refusing gate itself used, before the budget clamp (fix round m4:
+    /// no second reading, so the message's figures are the gate's); `None` (no reading, or off the
+    /// `system` domain) gives `None`.
+    fn ram_limit(&self, raw: Option<f64>, best_gb: f64) -> Option<MemLimit> {
+        let raw = raw?;
+        let budget = self.config.system_ram_budget_gb;
+        let text = ram_limit_text(raw, budget, best_gb);
+        Some(match budget {
+            Some(b) if best_gb >= b - 1e-6 => MemLimit {
+                key: "system_ram_budget_gb",
+                limit_gb: b,
+                avail_gb: raw,
+                text,
+            },
+            _ => MemLimit {
+                key: "live_free_memory",
+                limit_gb: raw,
+                avail_gb: raw,
+                text,
+            },
+        })
+    }
+
+    /// r092-adm item 1: the memory-budget limit for a refusal on `domain`
+    /// ([`vram_limit_text`]): which configuration set its total, and what is booked in it.
+    fn vram_limit(&self, domain: &str) -> MemLimit {
+        let (total, booked) = self.vram.read().map_or((0.0, 0.0), |v| v.domain_gb(domain));
+        let source = budget_source(
+            &self.config,
+            &self.inventory,
+            &self.inference_domain,
+            domain,
+        );
+        MemLimit {
+            key: source.key(),
+            limit_gb: total,
+            avail_gb: (total - booked).max(0.0),
+            text: vram_limit_text(&source, domain, total, booked, self.ram_reservation_gb()),
+        }
+    }
+
+    /// r092-adm item 1: a memory refusal whose text ends with the limit(s) that refuse it, and its
+    /// log line with the same limits as fields. `msg` is the refusal as before (every substring a
+    /// client or test matches is kept); `limits` empty leaves it unchanged.
+    fn memory_refusal(model_id: &str, msg: String, limits: &[MemLimit]) -> ModelError {
+        Self::log_memory_refusal(model_id, limits);
+        Self::memory_refusal_error(msg, limits)
+    }
+
+    /// [`Self::memory_refusal`]'s error alone, no log (the W3 probe's verdict).
+    fn memory_refusal_error(msg: String, limits: &[MemLimit]) -> ModelError {
+        if limits.is_empty() {
+            return ModelError::InsufficientMemory(msg);
+        }
+        let texts: Vec<&str> = limits.iter().map(|l| l.text.as_str()).collect();
+        ModelError::InsufficientMemory(format!("{msg} — {}", texts.join("; and ")))
+    }
+
+    /// [`Self::memory_refusal`]'s log line ("load refused: insufficient memory"); none when no
+    /// limit is named.
+    fn log_memory_refusal(model_id: &str, limits: &[MemLimit]) {
+        if limits.is_empty() {
+            return;
+        }
+        let keys: Vec<&str> = limits.iter().map(|l| l.key).collect();
+        let limit_gb: Vec<String> = limits
+            .iter()
+            .map(|l| format!("{:.1}", l.limit_gb))
+            .collect();
+        let avail_gb: Vec<String> = limits
+            .iter()
+            .map(|l| format!("{:.1}", l.avail_gb))
+            .collect();
+        tracing::warn!(
+            model = model_id,
+            limit = %keys.join(","),
+            limit_gb = %limit_gb.join(","),
+            avail_gb = %avail_gb.join(","),
+            "load refused: insufficient memory"
+        );
+    }
+
+    /// The OS reservation the live RAM gate keeps free: `system_ram_reservation_gb`, else the
+    /// OS default.
+    fn ram_reservation_gb(&self) -> f64 {
+        self.config
+            .system_ram_reservation_gb
+            .unwrap_or_else(os_memory::default_reservation_gb)
     }
 
     /// Why a boot preload (`no_evict`) does not fit beside the models already loaded, for the
@@ -11989,6 +12800,7 @@ impl ModelManager {
                 ram_needed_gb,
                 ram_avail_gb,
                 true,
+                &domain,
             ));
         }
 
@@ -12032,6 +12844,7 @@ impl ModelManager {
                 ram_needed_gb,
                 ram_avail_gb,
                 false,
+                &domain,
             ));
         }
 
@@ -12077,6 +12890,73 @@ impl ModelManager {
             )
         };
 
+        // r092-adm item 1: what refuses, by stable name, for `/check` and the clients.
+        let mut refused_by: Vec<String> = Vec::new();
+        if !fits {
+            if headroom_refusal.is_some() {
+                refused_by.push("device_headroom".to_owned());
+            }
+            if !blocked_by_busy.is_empty() {
+                refused_by.push("busy".to_owned());
+            }
+            let (vram_back, ram_back) = plan.iter().fold((0.0, 0.0), |(v, r), c| {
+                (v + c.allocated_gb, r + c.weight_gb)
+            });
+            let vram_short = plan_free_gb + vram_back < needed_gb;
+            let ram_short = !ram_admits(ram_back);
+            // The live RAM gate's limit, when it applies.
+            // r092-nf (review M1): a load past the static ceiling names that ceiling, as the
+            // load's own refusal does (`ram_static_limit`), never `live_free_memory`.
+            let ram_key = |include: bool| {
+                ram_avail_gb.filter(|_| include).and_then(|a| {
+                    if let Some(l) = ram_gate.needed.and_then(|need| {
+                        self.ram_static_limit(&domain, ram_gate.raw, need, ram_gate.floor)
+                    }) {
+                        return Some(l.key);
+                    }
+                    let best = os_memory::credited_avail_gb(a, ram_back, ram_gate.ceiling);
+                    self.ram_limit(ram_gate.raw, best).map(|l| l.key)
+                })
+            };
+            if refused_by.is_empty() {
+                // Fix round m3: the load's own order (`upfront_refusal`) — the RAM gate first,
+                // then the grace window, then the memory budget — so `rv check` and `rv load`
+                // name the same gate.
+                if ram_short {
+                    if let Some(k) = ram_key(true) {
+                        refused_by.push(k.to_owned());
+                    }
+                    if vram_short {
+                        refused_by.push(self.vram_limit(&domain).key.to_owned());
+                    }
+                } else {
+                    // The load's own grace test (`grace_window_refusal`): the VRAM gate would be
+                    // met once the models protected only by their grace window age out.
+                    let grace = self.grace_only_protected(model_id, &domain, force);
+                    if vram_short
+                        && !grace.0.is_empty()
+                        && plan_free_gb + vram_back + grace.1 >= needed_gb
+                    {
+                        refused_by.push("eviction_grace".to_owned());
+                    } else {
+                        // Neither alone short: the two together are (C7 F5) — both apply.
+                        let both = !vram_short;
+                        if vram_short || (both && vram_gated) {
+                            refused_by.push(self.vram_limit(&domain).key.to_owned());
+                        }
+                        if let Some(k) = ram_key(both) {
+                            refused_by.push(k.to_owned());
+                        }
+                    }
+                }
+            }
+            // r092-nf re-review N1: a static RAM refusal above total RAM names `system_memory`,
+            // and so does the derived system budget when it is short too — list each key once
+            // (first place kept).
+            let mut seen = std::collections::HashSet::new();
+            refused_by.retain(|k| seen.insert(k.clone()));
+        }
+
         Ok(AdmissionCheck {
             fits,
             needed_gb,
@@ -12087,6 +12967,9 @@ impl ModelManager {
             blocked_by_busy,
             ram_needed_gb,
             ram_avail_gb,
+            ram_raw_gb: ram_gate.raw,
+            domain,
+            refused_by,
             already_loaded: false,
             headroom_refusal,
             headroom_not_previewed: None,
@@ -12159,6 +13042,263 @@ impl ModelManager {
         {
             Ok(plan) => Ok((plan, reports)),
             Err(e) => Err(annotate_refusal_after_eviction(model_id, &evicted, e)),
+        }
+    }
+
+    /// The up-front "can this load ever fit" verdict of [`Self::ensure_vram_for`], before anything
+    /// is evicted (split out for W3, so an on-demand request is refused with the same error the
+    /// load would give). `Ok(None)`: no up-front refusal (the load's loop decides).
+    #[allow(clippy::too_many_lines)] // moved verbatim from `ensure_vram_loop`; one linear verdict
+    fn upfront_refusal(
+        &self,
+        model_id: &str,
+        domain: &str,
+        force: bool,
+        need: &UpfrontNeed,
+    ) -> Result<Option<(UpfrontKind, anyhow::Error, Vec<MemLimit>)>> {
+        let UpfrontNeed {
+            weight_gb,
+            total_minimum,
+            min_kv,
+            margin,
+            kv_need,
+            live_need,
+            kv_target_gb,
+            ram_floor,
+        } = *need;
+        // VRAM is credited with the whole reservation (weights + KV), live RAM with the
+        // weights plus the resident pool ([`ram_credit_gb`]) — the same split
+        // `plan_evictions` uses, so this check and the
+        // dry-run cannot disagree about what a sweep frees.
+        let (reclaimable_gb, reclaimable_weights_gb) =
+            self.max_reclaimable(model_id, domain, force);
+        // `free_gb()` reports `0.0` for a gating-disabled (`total_gb == 0.0`)
+        // or never-registered domain — unlike `fits()`, it has no "ungated"
+        // special case, so it must not be compared against `total_minimum`
+        // for such a domain. Detect that case the same way `fits()` does
+        // internally: an infinite request always "fits" an ungated domain.
+        let (free_gb, gating_disabled) = {
+            let vram = self
+                .vram
+                .read()
+                .map_err(|_| anyhow::anyhow!("vram lock poisoned"))?;
+            (vram.free_gb(domain), vram.fits(domain, f64::INFINITY))
+        };
+        let max_capacity = free_gb + reclaimable_gb;
+
+        let live_reading = self.live_system_reading(domain);
+        let live_avail = live_reading.map(|r| r.1);
+        let ram_ceiling = self.ram_ceiling_gb(domain);
+
+        // Models excluded from eviction only because they have requests running (D3): if
+        // evicting them too would make this load feasible, the refusal is "busy, retry or
+        // force", not "can never fit". Empty unless the busy rule is on.
+        let busy = self.busy_excluded(model_id, domain, force);
+        let busy_rescues = !busy.is_empty() && {
+            let busy_alloc: f64 = busy.iter().map(|b| b.allocated_gb).sum();
+            let busy_weights: f64 = busy.iter().map(|b| b.weight_gb).sum();
+            (gating_disabled || free_gb + reclaimable_gb + busy_alloc >= total_minimum)
+                && live_avail.is_none_or(|a| {
+                    os_memory::ram_floor_admits(
+                        os_memory::credited_avail_gb(
+                            a,
+                            reclaimable_weights_gb + busy_weights,
+                            ram_ceiling,
+                        ),
+                        live_need,
+                        ram_floor,
+                    )
+                })
+        };
+        let infeasible_now = !gating_disabled && max_capacity < total_minimum
+            || live_avail.is_some_and(|a| {
+                !os_memory::ram_floor_admits(
+                    os_memory::credited_avail_gb(a, reclaimable_weights_gb, ram_ceiling),
+                    live_need,
+                    ram_floor,
+                )
+            });
+        if infeasible_now && busy_rescues {
+            // Pure verdict (fix round m1): the load path logs and counts it.
+            return Ok(Some((
+                UpfrontKind::Busy,
+                ModelError::BlockedByBusy(busy.into_iter().map(|b| b.id).collect()).into(),
+                Vec::new(),
+            )));
+        }
+
+        // The memory-budget (VRAM-side) verdict, unchanged: `None` when the budget admits it.
+        let vram_verdict = || -> Option<(UpfrontKind, anyhow::Error, Vec<MemLimit>)> {
+            if gating_disabled || max_capacity >= total_minimum {
+                return None;
+            }
+            let grace = self.grace_only_protected(model_id, domain, force);
+            if !grace.0.is_empty() && max_capacity + grace.1 >= total_minimum {
+                return Some((
+                    UpfrontKind::Grace,
+                    Self::grace_window_refusal(model_id, total_minimum, max_capacity, &grace)
+                        .into(),
+                    Vec::new(),
+                ));
+            }
+            let tail = if reclaimable_gb <= 0.0 {
+                self.eviction_blocked_tail(model_id, domain, force)
+            } else {
+                "not enough even after evicting every evictable model in this domain — \
+                 free more VRAM or load a smaller model"
+            };
+            let msg = format!(
+                "insufficient VRAM: need {total_minimum:.1} GB \
+                 (weights {weight_gb:.1} + min KV {min_kv:.1} + margin {margin:.1}), at most \
+                 {max_capacity:.1} GB could ever be freed in this domain, {tail} — this load \
+                 can never fit, nothing was evicted"
+            );
+            let limits = vec![self.vram_limit(domain)];
+            Some((
+                UpfrontKind::NeverFits,
+                Self::memory_refusal_error(msg, &limits).into(),
+                limits,
+            ))
+        };
+
+        if let Some(avail) = live_avail {
+            let max_avail =
+                os_memory::credited_avail_gb(avail, reclaimable_weights_gb, ram_ceiling);
+            if !os_memory::ram_floor_admits(max_avail, live_need, ram_floor) {
+                // r092-nf: "never" only against the static ceiling — the most system RAM this
+                // box could ever offer the domain (`MemTotal`, capped by `system_ram_budget_gb`;
+                // the same figure caps the eviction credit above). Below it, only the live
+                // reading refuses: memory held outside this server's models can free up, so the
+                // refusal is transient. An unreadable `MemTotal` (no ceiling) proves no "never".
+                // Review M1: a static refusal names the ceiling (`system_ram_budget_gb` or
+                // `system_memory`), never the transient `live_free_memory`.
+                let never =
+                    self.ram_static_limit(domain, live_reading.map(|r| r.0), live_need, ram_floor);
+                // Live-only, but the memory budget can never hold it (e.g. models that cannot be
+                // evicted are booked in the `system` domain): that is the permanent answer. The
+                // RAM gate's text stays first, as `/check` lists it (fix round m3), and the
+                // budget's limit is named after it.
+                let budget_never = if never.is_none() {
+                    match vram_verdict() {
+                        Some((UpfrontKind::NeverFits, _, l)) => Some(l),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let verdict = match (&never, &budget_never) {
+                    (None, Some(_)) => {
+                        " — and the memory budget could not hold it even after \
+                                        every eviction — this load can never fit, nothing was \
+                                        evicted"
+                    }
+                    (Some(_), _) => {
+                        " — even all the system RAM this server may use could not \
+                                     hold it beside the reservation — this load can never fit, \
+                                     nothing was evicted"
+                    }
+                    (None, None) => LIVE_SHORT_PHRASE,
+                };
+                let msg = format!(
+                    "insufficient system memory: loading {model_id} needs ~{live_need:.1} GB \
+                     (weights {weight_gb:.1} + KV {kv_need:.1} + margin {margin:.1}){}, but \
+                     even evicting every evictable model in this domain would leave only \
+                     ~{max_avail:.1} GB system RAM available and {ram_floor:.1} GB must stay \
+                     free for the OS{verdict}",
+                    kv_charge_note(
+                        Self::kv_target_bound_gb(kv_target_gb, &self.config),
+                        kv_need
+                    ),
+                );
+                let kind = if never.is_some() || budget_never.is_some() {
+                    UpfrontKind::NeverFits
+                } else {
+                    UpfrontKind::LiveShort
+                };
+                let limits: Vec<MemLimit> = match never {
+                    Some(l) => vec![l],
+                    None => self
+                        .ram_limit(live_reading.map(|r| r.0), max_avail)
+                        .into_iter()
+                        .chain(budget_never.into_iter().flatten())
+                        .collect(),
+                };
+                return Ok(Some((
+                    kind,
+                    Self::memory_refusal_error(msg, &limits).into(),
+                    limits,
+                )));
+            }
+        }
+
+        Ok(vram_verdict())
+    }
+
+    /// W3: the error a load of on-demand `model_id` would give up front for memory, so the
+    /// request is answered `503 insufficient_memory` with that reason instead of "loading" and a
+    /// failure only the server log shows: it can never fit (configured caps, or system RAM
+    /// beyond the box's static ceiling, even after evicting every evictable model), or (r092-nf,
+    /// owner O1) only the live free system memory refuses it now ([`UpfrontKind::LiveShort`]:
+    /// the same 503 with `Retry-After`, no load started). `None` when the load may fit, when it
+    /// is only blocked by busy models or the eviction-grace window (those keep "loading"), or
+    /// when the model is not gated (no known weight). The need is the one the load computes
+    /// from the model's configured policy (no request overrides exist on this path).
+    pub(crate) fn on_demand_upfront_refusal(&self, model_id: &str) -> Option<ModelError> {
+        // Fix round M1: only a settled picture can say "never". While another load holds
+        // `load_lock`, or any model is Loading / Evicting, the tracker holds reservations that
+        // `max_reclaimable` (Ready models only) does not credit back, so the verdict could be a
+        // false "can never fit" — no early refusal then (the load itself decides).
+        let Ok(_settled) = self.load_lock.try_lock() else {
+            return None;
+        };
+        let (weight_gb, needs_kv_pool, domain) = {
+            let guard = self.read_models("on_demand_upfront_refusal");
+            if guard
+                .values()
+                .any(|r| matches!(r.state, ModelState::Loading | ModelState::Evicting))
+            {
+                return None;
+            }
+            let r = guard.get(model_id)?;
+            if r.state != ModelState::NotLoaded {
+                return None;
+            }
+            (
+                self.budget_weight_gb(r),
+                r.needs_kv_pool(),
+                r.domain.clone(),
+            )
+        };
+        if weight_gb <= 0.0 {
+            return None;
+        }
+        let kv_target_gb = self.resolved_kv_target_gb(model_id);
+        let min_kv = if needs_kv_pool {
+            self.config.min_kv_cache_gb
+        } else {
+            0.0
+        };
+        let margin = self.config.vram_safety_margin_gb;
+        let kv_need = if needs_kv_pool {
+            Self::conservative_kv_need_gb(kv_target_gb, &self.config)
+        } else {
+            0.0
+        };
+        let need = UpfrontNeed {
+            weight_gb,
+            total_minimum: weight_gb + min_kv + margin,
+            min_kv,
+            margin,
+            kv_need,
+            live_need: weight_gb + kv_need + margin,
+            kv_target_gb,
+            ram_floor: self.ram_reservation_gb(),
+        };
+        match self.upfront_refusal(model_id, &domain, false, &need) {
+            Ok(Some((UpfrontKind::NeverFits | UpfrontKind::LiveShort, e, _))) => {
+                e.downcast::<ModelError>().ok()
+            }
+            _ => None,
         }
     }
 
@@ -12261,107 +13401,33 @@ impl ModelManager {
         // Not for a C27 respawn restore (`no_evict`): it never evicts, so "could it fit after
         // evicting" is the wrong question; the loop below refuses it with its own reason.
         if !no_evict {
-            // VRAM is credited with the whole reservation (weights + KV), live RAM with the
-            // weights plus the resident pool ([`ram_credit_gb`]) — the same split
-            // `plan_evictions` uses, so this check and the
-            // dry-run cannot disagree about what a sweep frees.
-            let (reclaimable_gb, reclaimable_weights_gb) =
-                self.max_reclaimable(model_id, &domain, force);
-            // `free_gb()` reports `0.0` for a gating-disabled (`total_gb == 0.0`)
-            // or never-registered domain — unlike `fits()`, it has no "ungated"
-            // special case, so it must not be compared against `total_minimum`
-            // for such a domain. Detect that case the same way `fits()` does
-            // internally: an infinite request always "fits" an ungated domain.
-            let (free_gb, gating_disabled) = {
-                let vram = self
-                    .vram
-                    .read()
-                    .map_err(|_| anyhow::anyhow!("vram lock poisoned"))?;
-                (vram.free_gb(&domain), vram.fits(&domain, f64::INFINITY))
+            let need = UpfrontNeed {
+                weight_gb,
+                total_minimum,
+                min_kv,
+                margin,
+                kv_need,
+                live_need,
+                kv_target_gb,
+                ram_floor,
             };
-            let max_capacity = free_gb + reclaimable_gb;
-
-            let live_avail = self.live_system_avail_gb(&domain);
-            let ram_ceiling = self.ram_ceiling_gb(&domain);
-
-            // Models excluded from eviction only because they have requests running (D3): if
-            // evicting them too would make this load feasible, the refusal is "busy, retry or
-            // force", not "can never fit". Empty unless the busy rule is on.
-            let busy = self.busy_excluded(model_id, &domain, force);
-            let busy_rescues = !busy.is_empty() && {
-                let busy_alloc: f64 = busy.iter().map(|b| b.allocated_gb).sum();
-                let busy_weights: f64 = busy.iter().map(|b| b.weight_gb).sum();
-                (gating_disabled || free_gb + reclaimable_gb + busy_alloc >= total_minimum)
-                    && live_avail.is_none_or(|a| {
-                        os_memory::ram_floor_admits(
-                            os_memory::credited_avail_gb(
-                                a,
-                                reclaimable_weights_gb + busy_weights,
-                                ram_ceiling,
-                            ),
-                            live_need,
-                            ram_floor,
-                        )
-                    })
-            };
-            let infeasible_now = !gating_disabled && max_capacity < total_minimum
-                || live_avail.is_some_and(|a| {
-                    !os_memory::ram_floor_admits(
-                        os_memory::credited_avail_gb(a, reclaimable_weights_gb, ram_ceiling),
-                        live_need,
-                        ram_floor,
-                    )
-                });
-            if infeasible_now && busy_rescues {
-                return Err(Self::refuse_load_busy(
-                    model_id,
-                    busy.into_iter().map(|b| b.id).collect(),
-                ));
-            }
-
-            if let Some(avail) = live_avail {
-                let max_avail =
-                    os_memory::credited_avail_gb(avail, reclaimable_weights_gb, ram_ceiling);
-                if !os_memory::ram_floor_admits(max_avail, live_need, ram_floor) {
-                    return Err(ModelError::InsufficientMemory(format!(
-                        "insufficient system memory: loading {model_id} needs ~{live_need:.1} GB \
-                         (weights {weight_gb:.1} + KV {kv_need:.1} + margin {margin:.1}){}, but \
-                         even evicting every evictable model in this domain would leave only \
-                         ~{max_avail:.1} GB system RAM available and {ram_floor:.1} GB must stay \
-                         free for the OS — this load can never fit, nothing was evicted",
-                        kv_charge_note(
-                            Self::kv_target_bound_gb(kv_target_gb, &self.config),
-                            kv_need
-                        ),
-                    ))
-                    .into());
+            if let Some((kind, e, limits)) =
+                self.upfront_refusal(model_id, &domain, force, &need)?
+            {
+                // The verdict is pure (the W3 probe shares it); its log and counter are here.
+                match kind {
+                    UpfrontKind::Busy => {
+                        if let Some(ModelError::BlockedByBusy(ids)) = e.downcast_ref::<ModelError>()
+                        {
+                            Self::note_busy_refusal(model_id, ids);
+                        }
+                    }
+                    UpfrontKind::NeverFits | UpfrontKind::LiveShort => {
+                        Self::log_memory_refusal(model_id, &limits);
+                    }
+                    UpfrontKind::Grace => {}
                 }
-            }
-
-            if !gating_disabled && max_capacity < total_minimum {
-                let grace = self.grace_only_protected(model_id, &domain, force);
-                if !grace.0.is_empty() && max_capacity + grace.1 >= total_minimum {
-                    return Err(Self::grace_window_refusal(
-                        model_id,
-                        total_minimum,
-                        max_capacity,
-                        &grace,
-                    )
-                    .into());
-                }
-                let tail = if reclaimable_gb <= 0.0 {
-                    self.eviction_blocked_tail(model_id, &domain, force)
-                } else {
-                    "not enough even after evicting every evictable model in this domain — \
-                     free more VRAM or load a smaller model"
-                };
-                return Err(ModelError::InsufficientMemory(format!(
-                    "insufficient VRAM: need {total_minimum:.1} GB \
-                     (weights {weight_gb:.1} + min KV {min_kv:.1} + margin {margin:.1}), at most \
-                     {max_capacity:.1} GB could ever be freed in this domain, {tail} — this load \
-                     can never fit, nothing was evicted"
-                ))
-                .into());
+                return Err(e);
             }
         }
 
@@ -12387,7 +13453,8 @@ impl ModelManager {
             // Live system-RAM check: `None` unless this is the gated system domain
             // with a readable /proc/meminfo (else degrade to logical-only gating,
             // matching how an unreadable system budget is left ungated).
-            let live_avail = self.live_system_avail_gb(&domain);
+            let live_reading = self.live_system_reading(&domain);
+            let live_avail = live_reading.map(|r| r.1);
             let ram_ok =
                 live_avail.is_none_or(|a| os_memory::ram_floor_admits(a, live_need, ram_floor));
 
@@ -12659,7 +13726,7 @@ impl ModelManager {
                     if let Some(avail) = live_avail
                         && !ram_ok
                     {
-                        return Err(ModelError::InsufficientMemory(format!(
+                        let msg = format!(
                             "insufficient system memory: loading {model_id} needs ~{live_need:.1} GB \
                              (weights {weight_gb:.1} + KV {kv_need:.1} + margin {margin:.1}){}, but \
                              only {avail:.1} GB system RAM is available and {ram_floor:.1} GB must \
@@ -12668,7 +13735,12 @@ impl ModelManager {
                                 Self::kv_target_bound_gb(kv_target_gb, &self.config),
                                 kv_need
                             ),
-                        )).into());
+                        );
+                        let limits: Vec<MemLimit> = self
+                            .ram_limit(live_reading.map(|r| r.0), avail)
+                            .into_iter()
+                            .collect();
+                        return Err(Self::memory_refusal(model_id, msg, &limits).into());
                     }
                     let free = self
                         .vram
@@ -12676,23 +13748,16 @@ impl ModelManager {
                         .map_err(|_| anyhow::anyhow!("vram lock poisoned"))?
                         .free_gb(&domain);
                     let tail = self.eviction_blocked_tail(model_id, &domain, force);
-                    return Err(ModelError::InsufficientMemory(format!(
+                    let msg = format!(
                         "insufficient VRAM: need {total_minimum:.1} GB \
                          (weights {weight_gb:.1} + min KV {min_kv:.1} + margin {margin:.1}), \
                          only {free:.1} GB free, {tail}"
-                    ))
-                    .into());
+                    );
+                    return Err(
+                        Self::memory_refusal(model_id, msg, &[self.vram_limit(&domain)]).into(),
+                    );
                 }
                 Some(id) => {
-                    // Name the gate that is actually binding: on a UMA box it is
-                    // often live system RAM, and "for VRAM" sent an operator
-                    // looking at the wrong budget (seen on the Windows trip).
-                    tracing::info!(
-                        evicting = %id,
-                        loading = model_id,
-                        constraint = if ram_ok { "vram" } else { "system_ram" },
-                        "LRU eviction to make room"
-                    );
                     if predicted.is_none()
                         && !boot
                         && !settled_before_plan
@@ -12799,6 +13864,20 @@ impl ModelManager {
                     );
                     // The victim was idle when picked; if it turned busy since, the load is
                     // refused (retryable) rather than aborting that request (D3).
+                    // X3 (r092-adm item 5): logged here, where the eviction really starts (it used
+                    // to be logged when the victim was picked, before the settle wait, the preview
+                    // and a possible refusal, so it could appear for a model that was not evicted).
+                    // Name the gate that is actually binding: on a UMA box it is
+                    // often live system RAM, and "for VRAM" sent an operator
+                    // looking at the wrong budget (seen on the Windows trip). Its `model evicted`
+                    // line follows after the drain (`drained_ms`, up to the load drain deadline
+                    // for a busy victim of a forced load) and the engine teardown (`teardown_ms`).
+                    tracing::info!(
+                        evicting = %id,
+                        loading = model_id,
+                        constraint = if ram_ok { "vram" } else { "system_ram" },
+                        "LRU eviction to make room"
+                    );
                     let report = match self.evict_model_for_load(&id, force).await {
                         Err(e)
                             if matches!(
@@ -12821,7 +13900,7 @@ impl ModelManager {
                         // on what the system really holds now plus the models still evictable.
                         // When evictions return less than their weights were credited, this
                         // refuses before the next victim instead of evicting every resident.
-                        if let Some(avail) = self.live_system_avail_gb(&domain) {
+                        if let Some((raw, avail)) = self.live_system_reading(&domain) {
                             let (_, rest_weights_gb) =
                                 self.max_reclaimable(model_id, &domain, force);
                             let best = os_memory::credited_avail_gb(
@@ -12830,15 +13909,17 @@ impl ModelManager {
                                 self.ram_ceiling_gb(&domain),
                             );
                             if !os_memory::ram_floor_admits(best, live_need, ram_floor) {
-                                return Err(ModelError::InsufficientMemory(format!(
+                                let msg = format!(
                                     "insufficient system memory: loading {model_id} needs \
                                      ~{live_need:.1} GB; after evicting {} the system has \
                                      ~{avail:.1} GB available and evicting the rest could reach \
                                      at most ~{best:.1} GB, with {ram_floor:.1} GB kept free for \
                                      the OS — stopping, no further models evicted",
                                     evicted.join(", "),
-                                ))
-                                .into());
+                                );
+                                let limits: Vec<MemLimit> =
+                                    self.ram_limit(Some(raw), best).into_iter().collect();
+                                return Err(Self::memory_refusal(model_id, msg, &limits).into());
                             }
                         }
                     }
@@ -13158,13 +14239,23 @@ impl ModelManager {
                 kv_note: kv_charge_note(Self::kv_target_bound_gb(kv_target_gb, &self.config), kv),
             }
         });
-        ModelError::InsufficientMemory(preview_refusal_text(
-            model_id,
-            ram.as_ref(),
-            c.vram_gated
-                .then_some((c.needed_gb, c.free_gb, c.free_gb + reclaim_alloc)),
-            &c.would_evict,
-        ))
+        let vram = c
+            .vram_gated
+            .then_some((c.needed_gb, c.free_gb, c.free_gb + reclaim_alloc));
+        let msg = preview_refusal_text(model_id, ram.as_ref(), vram, &c.would_evict);
+        // r092-adm item 1: the limits of the gates `preview_refusal_text` names (the same tests).
+        let mut limits = Vec::new();
+        if let Some(r) = ram
+            .as_ref()
+            .filter(|r| !os_memory::ram_floor_admits(r.reachable, r.need, r.floor))
+            && let Some(l) = self.ram_limit(c.ram_raw_gb, r.reachable)
+        {
+            limits.push(l);
+        }
+        if vram.is_some_and(|(need, _, reachable)| reachable < need) {
+            limits.push(self.vram_limit(domain));
+        }
+        Self::memory_refusal(model_id, msg, &limits)
     }
 
     /// Models kept out of the plan only because they are busy, whose eviction (after the idle
@@ -13202,6 +14293,12 @@ impl ModelManager {
     /// `rustedvino_load_refusals_total{reason="busy"}` is how an operator spots the failure mode
     /// of this rule, a client keeping other models busy.
     fn refuse_load_busy(model_id: &str, blockers: Vec<String>) -> anyhow::Error {
+        Self::note_busy_refusal(model_id, &blockers);
+        ModelError::BlockedByBusy(blockers).into()
+    }
+
+    /// The log line and `load_refusals_total{reason="busy"}` of a busy refusal.
+    fn note_busy_refusal(model_id: &str, blockers: &[String]) {
         tracing::warn!(
             loading = model_id,
             blocked_by = ?blockers,
@@ -13209,7 +14306,6 @@ impl ModelManager {
              retry when they finish, or load with force"
         );
         crate::metrics::record_load_refusal("busy");
-        ModelError::BlockedByBusy(blockers).into()
     }
 
     /// Whether a non-forced eviction treats a model with requests running as protected (D3).
@@ -13491,7 +14587,8 @@ impl ModelManager {
     }
 
     /// MR-5a: the refusal for a load that does not fit now but would once models protected only
-    /// by their eviction-grace window age out — transient, so not "can never fit".
+    /// by their eviction-grace window age out — transient, so not "can never fit". Its wait is
+    /// read back by [`grace_retry_after_secs`] for the 503's `Retry-After` (X3).
     fn grace_window_refusal(
         model_id: &str,
         need_gb: f64,
@@ -13557,7 +14654,8 @@ impl ModelManager {
         needs_kv_pool: bool,
         kv_target_gb: f64,
     ) -> RamGate {
-        let avail_gb = self.live_system_avail_gb(domain);
+        let reading = self.live_system_reading(domain);
+        let avail_gb = reading.map(|r| r.1);
         let needed_gb = avail_gb.map(|_| {
             let kv_need = if needs_kv_pool {
                 Self::conservative_kv_need_gb(kv_target_gb, &self.config)
@@ -13568,6 +14666,7 @@ impl ModelManager {
         });
         RamGate {
             avail: avail_gb,
+            raw: reading.map(|r| r.0),
             needed: needed_gb,
             floor: self
                 .config
@@ -13584,12 +14683,68 @@ impl ModelManager {
         if domain != DOMAIN_SYSTEM {
             return None;
         }
-        let total = os_memory::total_ram_gb()?;
+        let total = Self::mem_total_gb()?;
         Some(
             self.config
                 .system_ram_budget_gb
                 .map_or(total, |budget| total.min(budget)),
         )
+    }
+
+    /// `MemTotal` in GiB ([`os_memory::total_ram_gb`]); a test's [`TEST_MEM_TOTAL_GB`] when set.
+    fn mem_total_gb() -> Option<f64> {
+        #[cfg(test)]
+        if let Some(total) = TEST_MEM_TOTAL_GB.with(std::cell::Cell::get) {
+            return Some(total);
+        }
+        os_memory::total_ram_gb()
+    }
+
+    /// r092-nf (review M1): the limit of a system-RAM load that can **never** fit — `live_need`
+    /// plus the `floor` kept free does not fit the static ceiling ([`Self::ram_ceiling_gb`],
+    /// else `system_ram_budget_gb`) — named after that ceiling: `system_ram_budget_gb` when the
+    /// budget is it, else `system_memory` (total RAM). `None` when the ceiling admits the load
+    /// (only the live reading can refuse it: transient) or no ceiling is known. The load's
+    /// up-front refusal and `/check` both use it, so they name the same key.
+    fn ram_static_limit(
+        &self,
+        domain: &str,
+        raw: Option<f64>,
+        live_need: f64,
+        floor: f64,
+    ) -> Option<MemLimit> {
+        if domain != DOMAIN_SYSTEM {
+            return None;
+        }
+        let budget = self.config.system_ram_budget_gb;
+        let ceiling = self.ram_ceiling_gb(domain).or(budget)?;
+        if os_memory::ram_floor_admits(ceiling, live_need, floor) {
+            return None;
+        }
+        let raw = raw.unwrap_or(0.0);
+        Some(if budget.is_some_and(|b| b <= ceiling + 1e-6) {
+            MemLimit {
+                key: "system_ram_budget_gb",
+                limit_gb: ceiling,
+                avail_gb: raw,
+                text: format!(
+                    "limited by `system_ram_budget_gb` = {ceiling:.1} GB less \
+                     `system_ram_reservation_gb` = {floor:.1} GB (the system has {raw:.1} GB \
+                     available now)"
+                ),
+            }
+        } else {
+            MemLimit {
+                key: "system_memory",
+                limit_gb: ceiling,
+                avail_gb: raw,
+                text: format!(
+                    "limited by total system RAM, {ceiling:.1} GB less \
+                     `system_ram_reservation_gb` = {floor:.1} GB (the system has {raw:.1} GB \
+                     available now)"
+                ),
+            }
+        })
     }
 
     /// The KV pool a load will *conservatively* be charged for by the live
@@ -13987,6 +15142,7 @@ impl ModelManager {
             r.kv_gate_detail = None;
             r.headroom = None;
             r.kv_resolution = None;
+            r.prefix_caching = None;
             r.max_prompt_tokens = 0;
         }
         // Always safe — no-op if the model was never allocated (e.g. vram_gb=0.0).
@@ -14388,6 +15544,41 @@ mod load_cancel_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("{id} stayed stalled");
+    }
+
+    /// Fix round m8: the realtime resolver does not await a load that is past its deadline
+    /// (booked as stalled); a load still within it is awaited.
+    #[tokio::test]
+    async fn realtime_resolver_does_not_await_a_stalled_load() {
+        let (mm, release) = gated_mm(1).await;
+        let mm = Arc::new(mm);
+        let load = tokio::spawn({
+            let mm = Arc::clone(&mm);
+            async move { mm.load_model("m").await }
+        });
+        for _ in 0..200 {
+            if mm.is_loading("m") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let res = mm.resolve_realtime_llm(Some("m"));
+        assert_eq!(
+            (res.source, res.loading),
+            ("requested", true),
+            "within its deadline"
+        );
+        assert!(
+            load.await.unwrap().is_err(),
+            "past its deadline: LoadTimeout"
+        );
+        assert!(mm.overdue_load("m").is_some(), "booked as stalled");
+        let res = mm.resolve_realtime_llm(Some("m"));
+        assert!(
+            !(res.model_id == "m" && res.source == "requested" && res.loading),
+            "a stalled load is not awaited: {res:?}"
+        );
+        release.send(true).unwrap();
     }
 
     /// 0.9.0 review D: an added model whose load passes its deadline stays registered (stalled,
@@ -15249,6 +16440,441 @@ pub(crate) mod tests {
         assert_eq!(budget_of(&b, "GPU.1"), Some(12.0));
     }
 
+    /// r092-adm item 1: `budget_source` names the branch `assemble_domain_budgets` took, for
+    /// every precedence case the assemble tests above pin (and their budgets stay as they were).
+    #[test]
+    fn budget_source_follows_the_assemble_precedence() {
+        let mut cfg = make_config(&[], 22.5);
+        cfg.device = "GPU.1".to_owned();
+        let inv = DeviceInventory::from_devices(vec![
+            dev("GPU.1", DeviceKind::DiscreteGpu),
+            dev_mem("GPU.2", DeviceKind::DiscreteGpu, 8.0),
+            dev("GPU.0", DeviceKind::IntegratedGpu),
+        ]);
+        let src =
+            |cfg: &Config, inv: &DeviceInventory, d: &str| budget_source(cfg, inv, "GPU.1", d);
+        assert_eq!(src(&cfg, &inv, "GPU.1"), BudgetSource::TotalVramGb);
+        assert_eq!(src(&cfg, &inv, "GPU.2"), BudgetSource::DeviceReported);
+        assert_eq!(src(&cfg, &inv, DOMAIN_SYSTEM), BudgetSource::SystemDerived);
+        let b = assemble_domain_budgets(&cfg, &inv, "GPU.1", 11.0);
+        assert_eq!(budget_of(&b, "GPU.1"), Some(22.5));
+        assert_eq!(budget_of(&b, "GPU.2"), Some(8.0));
+        assert_eq!(budget_of(&b, DOMAIN_SYSTEM), Some(11.0));
+
+        let mut over = cfg.clone();
+        over.domain_budgets.insert("GPU.1".to_owned(), 20.0);
+        over.domain_budgets.insert(DOMAIN_SYSTEM.to_owned(), 5.0);
+        assert_eq!(src(&over, &inv, "GPU.1"), BudgetSource::DomainBudgets);
+        assert_eq!(src(&over, &inv, DOMAIN_SYSTEM), BudgetSource::DomainBudgets);
+
+        // `total_vram_gb` 0.0 on a reporting dGPU → the reported figure; above it → capped.
+        let reporting =
+            DeviceInventory::from_devices(vec![dev_mem("GPU.1", DeviceKind::DiscreteGpu, 15.13)]);
+        let mut zero = cfg.clone();
+        zero.total_vram_gb = 0.0;
+        assert_eq!(
+            src(&zero, &reporting, "GPU.1"),
+            BudgetSource::DeviceReported
+        );
+        let mut big = cfg.clone();
+        big.total_vram_gb = 30.0;
+        assert_eq!(
+            src(&big, &reporting, "GPU.1"),
+            BudgetSource::CappedToDevice {
+                configured_gb: 30.0
+            }
+        );
+        let b = assemble_domain_budgets(&big, &reporting, "GPU.1", 11.0);
+        assert_eq!(budget_of(&b, "GPU.1"), Some(15.13), "the cap is unchanged");
+        let mut small = cfg;
+        small.total_vram_gb = 12.0;
+        assert_eq!(src(&small, &reporting, "GPU.1"), BudgetSource::TotalVramGb);
+    }
+
+    /// X3 (r092-adm item 5): the grace refusal's wait reads back as `Retry-After` seconds (rounded
+    /// up, at least 1); other memory refusals have none.
+    #[test]
+    fn grace_refusal_wait_reads_back_as_retry_after() {
+        let msg = |wait: f64| {
+            ModelManager::grace_window_refusal("big", 12.0, 4.0, &(vec!["a".to_owned()], 8.0, wait))
+                .to_string()
+        };
+        assert_eq!(grace_retry_after_secs(&msg(41.2)), Some(42));
+        assert_eq!(grace_retry_after_secs(&msg(0.0)), Some(1));
+        assert_eq!(
+            grace_retry_after_secs(
+                "insufficient VRAM: need 30.0 GB … — this load can never fit, nothing was evicted"
+            ),
+            None
+        );
+    }
+
+    /// r092-adm item 1: the limit clauses name the key and give both figures.
+    #[test]
+    fn limit_texts_name_the_limit_with_both_figures() {
+        assert_eq!(
+            ram_limit_text(26.7, Some(17.0), 17.0),
+            "limited by `system_ram_budget_gb` = 17.0 GB (the system has 26.7 GB available now)"
+        );
+        let live = ram_limit_text(9.3, Some(17.0), 12.0);
+        assert!(
+            live.starts_with("limited by live free memory: the system has 9.3 GB"),
+            "{live}"
+        );
+        assert!(
+            live.contains("`system_ram_budget_gb` = 17.0 GB is not the limit"),
+            "{live}"
+        );
+        assert!(ram_limit_text(9.3, None, 9.3).contains("`system_ram_budget_gb` is not set"));
+        let v = vram_limit_text(&BudgetSource::TotalVramGb, "GPU.1", 16.0, 11.2, 4.0);
+        assert_eq!(
+            v,
+            "limited by `total_vram_gb` = 16.0 GB; 11.2 GB of it is booked by loaded models now"
+        );
+        let d = vram_limit_text(&BudgetSource::DomainBudgets, "system", 20.0, 0.0, 4.0);
+        assert!(d.contains("`domain_budgets[\"system\"]` = 20.0 GB"), "{d}");
+        let s = vram_limit_text(&BudgetSource::SystemDerived, "system", 26.0, 0.0, 4.0);
+        assert!(s.contains("`system_ram_reservation_gb` = 4.0 GB"), "{s}");
+        let c = vram_limit_text(
+            &BudgetSource::CappedToDevice {
+                configured_gb: 30.0,
+            },
+            "GPU.1",
+            15.1,
+            0.0,
+            4.0,
+        );
+        assert!(c.contains("`total_vram_gb` = 30.0 GB is larger"), "{c}");
+    }
+
+    /// Fix round m3: with both the RAM gate and the memory budget short, `/check` lists the RAM
+    /// gate first — the load refuses on it first (`upfront_refusal`), so `rv check` and `rv load`
+    /// name the same gate.
+    #[tokio::test]
+    async fn check_names_the_ram_gate_first_as_the_load_does() {
+        let _ram = FakeLiveAvail::set(3.0);
+        // r092-nf: total RAM holds the load (only the live reading and the budget refuse it).
+        let _total = FakeMemTotal::set(64.0);
+        let mut cfg = make_config(&[("both-short", 8.0)], 40.0);
+        cfg.device = "GPU.1".to_owned();
+        cfg.default_kv_cache_gb = 1.0;
+        cfg.system_ram_reservation_gb = Some(1.0);
+        // The system domain's budget is short too.
+        cfg.domain_budgets.insert(DOMAIN_SYSTEM.to_owned(), 5.0);
+        cfg.models
+            .entry("both-short".to_owned())
+            .or_default()
+            .policy = config::ModelPolicy {
+            device: Some("GPU.0".to_owned()),
+            ..Default::default()
+        };
+        let mm = ModelManager::new_with_inventory(
+            cfg,
+            Arc::new(MockEngineFactory::default()),
+            Arc::new(fleet_inventory()),
+        )
+        .await
+        .unwrap();
+        let c = mm.check_admission("both-short").unwrap();
+        assert!(!c.fits);
+        assert_eq!(
+            c.refused_by,
+            vec!["live_free_memory".to_owned(), "domain_budgets".to_owned()],
+            "RAM first, as the load"
+        );
+        let msg = mm.load_model("both-short").await.unwrap_err().to_string();
+        assert!(msg.starts_with("insufficient system memory"), "{msg}");
+        assert!(msg.contains("limited by live free memory"), "{msg}");
+        // r092-nf: the live reading alone would be transient, but the 5 GB budget can never hold
+        // an 8 GB model — still "can never fit" (no `Retry-After`), the budget named too.
+        assert!(msg.contains("can never fit, nothing was evicted"), "{msg}");
+        assert!(!live_memory_refusal(&msg), "{msg}");
+        assert!(msg.contains("`domain_budgets"), "{msg}");
+    }
+
+    /// r092-adm item 1: a load the live RAM gate refuses names `system_ram_budget_gb` when the
+    /// budget clamps the reading, live free memory when it does not; `/check` says the same in
+    /// `refused_by` and gives the domain. The old text stays (clients match on it).
+    /// r092-nf: the budget case (static ceiling 3.0 GB) still "can never fit", named after the
+    /// budget less the reservation; the live case (no budget: the ceiling is `MemTotal`, which
+    /// holds a ~3 GB load) "does not fit now" — it used to say "can never fit" too (F1).
+    #[tokio::test]
+    async fn a_ram_refusal_names_the_budget_or_live_memory_as_the_limit() {
+        let never = " — even all the system RAM this server may use could not hold it beside the \
+                     reservation — this load can never fit, nothing was evicted";
+        for (budget, avail, key, want, verdict) in [
+            (
+                Some(3.0),
+                9.0,
+                "system_ram_budget_gb",
+                "limited by `system_ram_budget_gb` = 3.0 GB less `system_ram_reservation_gb` = 1.0 GB (the system has 9.0 GB available now)",
+                never,
+            ),
+            (
+                None,
+                3.0,
+                "live_free_memory",
+                "limited by live free memory: the system has 3.0 GB available now (`system_ram_budget_gb` is not set)",
+                LIVE_SHORT_PHRASE,
+            ),
+        ] {
+            let _ram = FakeLiveAvail::set(avail);
+            let _total = FakeMemTotal::set(64.0);
+            let mut cfg = make_config(&[("lim-ram", 2.0)], 40.0);
+            cfg.device = "GPU.1".to_owned();
+            cfg.default_kv_cache_gb = 1.0;
+            cfg.system_ram_reservation_gb = Some(1.0);
+            cfg.system_ram_budget_gb = budget;
+            cfg.domain_budgets.insert(DOMAIN_SYSTEM.to_owned(), 40.0);
+            cfg.models.entry("lim-ram".to_owned()).or_default().policy = config::ModelPolicy {
+                device: Some("GPU.0".to_owned()),
+                ..Default::default()
+            };
+            let mm = ModelManager::new_with_inventory(
+                cfg,
+                Arc::new(MockEngineFactory::default()),
+                Arc::new(fleet_inventory()),
+            )
+            .await
+            .unwrap();
+            let c = mm.check_admission("lim-ram").unwrap();
+            assert!(!c.fits);
+            assert_eq!(c.domain, DOMAIN_SYSTEM);
+            assert_eq!(c.refused_by, vec![key.to_owned()]);
+            let err = mm.load_model("lim-ram").await.unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(
+                    err.downcast_ref::<ModelError>(),
+                    Some(ModelError::InsufficientMemory(_))
+                ),
+                "{msg}"
+            );
+            assert!(msg.contains("insufficient system memory"), "{msg}");
+            assert!(msg.contains(verdict), "{msg}");
+            assert_eq!(
+                msg.contains("never"),
+                budget.is_some(),
+                "only the static ceiling says never: {msg}"
+            );
+            assert_eq!(live_memory_refusal(&msg), budget.is_none(), "{msg}");
+            assert!(msg.contains(want), "{msg}");
+        }
+    }
+
+    /// r092-nf: "can never fit" is judged against the static ceiling. With no budget the ceiling
+    /// is `MemTotal` (16 GB here): an 18 GB load is "never", named `system_memory` (total RAM)
+    /// by the load and by `/check` (review M1), never `live_free_memory`. A live-only shortfall
+    /// is answered up front too (owner O1), with the "does not fit now" text.
+    #[tokio::test]
+    async fn never_fit_is_judged_against_the_static_ceiling_not_live_memory() {
+        let _ram = FakeLiveAvail::set(3.0);
+        let _total = FakeMemTotal::set(16.0);
+        let mut cfg = make_config(&[("huge", 17.0), ("small", 2.0)], 40.0);
+        cfg.device = "GPU.1".to_owned();
+        cfg.default_kv_cache_gb = 1.0;
+        cfg.system_ram_reservation_gb = Some(1.0);
+        cfg.domain_budgets.insert(DOMAIN_SYSTEM.to_owned(), 200.0);
+        for id in ["huge", "small"] {
+            let e = cfg.models.get_mut(id).unwrap();
+            e.policy = config::ModelPolicy {
+                device: Some("GPU.0".to_owned()),
+                ..Default::default()
+            };
+            e.policy.load = config::LoadPolicy::OnDemand;
+        }
+        let mm = ModelManager::new_with_inventory(
+            cfg,
+            Arc::new(MockEngineFactory::default()),
+            Arc::new(fleet_inventory()),
+        )
+        .await
+        .unwrap();
+        let Some(ModelError::InsufficientMemory(msg)) = mm.on_demand_upfront_refusal("huge") else {
+            panic!("a load above MemTotal can never fit");
+        };
+        assert!(
+            msg.contains("this load can never fit, nothing was evicted"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                "limited by total system RAM, 16.0 GB less `system_ram_reservation_gb` = 1.0 GB \
+                 (the system has 3.0 GB available now)"
+            ),
+            "{msg}"
+        );
+        assert!(!msg.contains("live free memory"), "{msg}");
+        assert!(!live_memory_refusal(&msg), "{msg}");
+        assert_eq!(
+            mm.check_admission("huge").unwrap().refused_by,
+            vec!["system_memory".to_owned()],
+            "/check names the same ceiling"
+        );
+        let load = mm.load_model("huge").await.unwrap_err().to_string();
+        assert_eq!(load, msg, "the load gives the early answer's error");
+
+        let Some(ModelError::InsufficientMemory(early)) = mm.on_demand_upfront_refusal("small")
+        else {
+            panic!("O1: a live-only shortfall is answered up front too");
+        };
+        assert!(live_memory_refusal(&early), "{early}");
+        let msg = mm.load_model("small").await.unwrap_err().to_string();
+        assert_eq!(msg, early);
+        assert!(!msg.contains("never"), "{msg}");
+        assert!(msg.contains("limited by live free memory"), "{msg}");
+        assert_eq!(
+            mm.check_admission("small").unwrap().refused_by,
+            vec!["live_free_memory".to_owned()],
+            "the wire key is unchanged"
+        );
+    }
+
+    /// r092-nf (review M1, owner O3): budget 20 GB, 10 GB available, an 18 GB load and a 4 GB
+    /// reservation: the budget less the reservation (16 GB) can never hold it. The refusal and
+    /// `/check` name `system_ram_budget_gb` — not `live_free_memory` "… is not the limit", as the
+    /// live-figure rule (10 GB below the budget) used to.
+    #[tokio::test]
+    async fn a_budget_ceiling_never_fit_names_the_budget_not_live_memory() {
+        let _ram = FakeLiveAvail::set(10.0);
+        let _total = FakeMemTotal::set(64.0);
+        let mut cfg = make_config(&[("big", 17.0)], 40.0);
+        cfg.device = "GPU.1".to_owned();
+        cfg.default_kv_cache_gb = 1.0;
+        cfg.system_ram_reservation_gb = Some(4.0);
+        cfg.system_ram_budget_gb = Some(20.0);
+        cfg.domain_budgets.insert(DOMAIN_SYSTEM.to_owned(), 200.0);
+        cfg.models.entry("big".to_owned()).or_default().policy = config::ModelPolicy {
+            device: Some("GPU.0".to_owned()),
+            ..Default::default()
+        };
+        let mm = ModelManager::new_with_inventory(
+            cfg,
+            Arc::new(MockEngineFactory::default()),
+            Arc::new(fleet_inventory()),
+        )
+        .await
+        .unwrap();
+        let c = mm.check_admission("big").unwrap();
+        assert_eq!(c.refused_by, vec!["system_ram_budget_gb".to_owned()]);
+        let msg = mm.load_model("big").await.unwrap_err().to_string();
+        assert!(msg.contains("needs ~18.0 GB"), "{msg}");
+        assert!(
+            msg.contains("this load can never fit, nothing was evicted"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                "limited by `system_ram_budget_gb` = 20.0 GB less `system_ram_reservation_gb` = \
+                 4.0 GB (the system has 10.0 GB available now)"
+            ),
+            "{msg}"
+        );
+        assert!(!msg.contains("is not the limit"), "{msg}");
+        assert!(!msg.contains("live free memory"), "{msg}");
+        assert!(!live_memory_refusal(&msg), "{msg}");
+    }
+
+    /// r092-nf re-review N1: with neither `system_ram_budget_gb` nor `domain_budgets["system"]`
+    /// (the default), a load above total RAM is short on the RAM ceiling and on the derived
+    /// system budget — both named `system_memory`; `/check` lists it once.
+    #[tokio::test]
+    async fn refused_by_lists_system_memory_once_without_budgets() {
+        let _ram = FakeLiveAvail::set(10.0);
+        let _total = FakeMemTotal::set(64.0);
+        let mut cfg = make_config(&[("vast", 10_000.0)], 40.0);
+        cfg.device = "GPU.1".to_owned();
+        cfg.default_kv_cache_gb = 1.0;
+        cfg.system_ram_reservation_gb = Some(4.0);
+        cfg.models.entry("vast".to_owned()).or_default().policy = config::ModelPolicy {
+            device: Some("GPU.0".to_owned()),
+            ..Default::default()
+        };
+        let mm = ModelManager::new_with_inventory(
+            cfg,
+            Arc::new(MockEngineFactory::default()),
+            Arc::new(fleet_inventory()),
+        )
+        .await
+        .unwrap();
+        let c = mm.check_admission("vast").unwrap();
+        assert!(!c.fits);
+        assert_eq!(c.refused_by, vec!["system_memory".to_owned()]);
+        let msg = mm.load_model("vast").await.unwrap_err().to_string();
+        assert!(
+            msg.contains("limited by total system RAM, 64.0 GB"),
+            "{msg}"
+        );
+    }
+
+    /// r092-nf (review m4): the live-only marker — with its fixed neighbours — is built by one
+    /// refusal only: no other source text in `src/model_manager` or `src/handlers` contains it
+    /// (tests use the const), and loose mentions of "does not fit now" do not match.
+    #[test]
+    fn the_live_short_phrase_is_only_in_the_live_only_refusal() {
+        fn scan(dir: &std::path::Path, hits: &mut Vec<String>, refs: &mut usize) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, hits, refs);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for _ in text.matches(LIVE_SHORT_PHRASE) {
+                        hits.push(path.display().to_string());
+                    }
+                    // Spelled with `concat!` so this test's own source does not count.
+                    *refs += text.matches(concat!("{", "LIVE_SHORT_PHRASE", "}")).count()
+                        + text.matches(concat!("=> ", "LIVE_SHORT_PHRASE")).count();
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut hits, mut refs) = (Vec::new(), 0);
+        for sub in ["model_manager", "handlers"] {
+            scan(&root.join(sub), &mut hits, &mut refs);
+        }
+        assert_eq!(hits.len(), 1, "only the const holds the text: {hits:?}");
+        assert!(hits[0].ends_with("model_manager/mod.rs"), "{hits:?}");
+        assert_eq!(refs, 1, "one refusal builds the phrase");
+        assert!(!live_memory_refusal(
+            "insufficient VRAM: … this load can never fit, nothing was evicted"
+        ));
+        assert!(!live_memory_refusal(
+            "a load that does not fit now but would later"
+        ));
+    }
+
+    /// r092-adm item 1: a load the memory budget refuses names the key that set the budget, and
+    /// `/check` names it in `refused_by`.
+    #[tokio::test]
+    async fn a_budget_refusal_names_the_configured_cap() {
+        let mut cfg = make_config(&[("lim-vram", 30.0)], 16.0);
+        cfg.device = "GPU.1".to_owned();
+        let mm = ModelManager::new_with_inventory(
+            cfg,
+            Arc::new(MockEngineFactory::default()),
+            Arc::new(DeviceInventory::from_devices(vec![dev(
+                "GPU.1",
+                DeviceKind::DiscreteGpu,
+            )])),
+        )
+        .await
+        .unwrap();
+        let c = mm.check_admission("lim-vram").unwrap();
+        assert!(!c.fits);
+        assert_eq!(c.domain, "GPU.1");
+        assert_eq!(c.refused_by, vec!["total_vram_gb".to_owned()]);
+        let msg = mm.load_model("lim-vram").await.unwrap_err().to_string();
+        assert!(msg.contains("insufficient VRAM"), "{msg}");
+        assert!(msg.contains("can never fit, nothing was evicted"), "{msg}");
+        assert!(
+            msg.contains(
+                "limited by `total_vram_gb` = 16.0 GB; 0.0 GB of it is booked by loaded models now"
+            ),
+            "{msg}"
+        );
+    }
+
     fn cand(id: &str, allocated: f64, weight: f64) -> EvictionCandidate {
         EvictionCandidate {
             id: id.to_owned(),
@@ -15824,6 +17450,7 @@ pub(crate) mod tests {
             max_tokens_cap: 8192, // the production default
             stream_first_token_timeout_secs: 600,
             stream_token_gap_timeout_secs: 120,
+            neutralize_special_tokens: true,
             bind_addr: "127.0.0.1".to_owned(), // loopback — irrelevant for unit tests
             port: 11_437,
             allow_insecure_public_bind: false,
@@ -17315,6 +18942,144 @@ pub(crate) mod tests {
             !ctx.template.is_empty(),
             "template must be populated on load"
         );
+    }
+
+    /// W7 review R3: an empty guard with the switch on is a startup warning (once per model);
+    /// with the switch off, or a non-empty guard, it is not.
+    #[test]
+    fn an_empty_token_guard_is_a_startup_warning_when_the_switch_is_on() {
+        let unguarded = |id: &str| {
+            crate::startup::startup_warnings()
+                .iter()
+                .filter(|w| {
+                    w.code == "special_tokens_unguarded"
+                        && w.message.starts_with(&format!("'{id}' "))
+                })
+                .count()
+        };
+        let empty = crate::special_tokens::SpecialTokenGuard::empty();
+        note_token_guard("w7r3-on", &empty, true);
+        note_token_guard("w7r3-on", &empty, true);
+        assert_eq!(unguarded("w7r3-on"), 1);
+        note_token_guard("w7r3-off", &empty, false);
+        assert_eq!(unguarded("w7r3-off"), 0);
+        let guard = crate::special_tokens::SpecialTokenGuard::new(["<|im_end|>", "python"]);
+        note_token_guard("w7r3-full", &guard, true);
+        assert_eq!(unguarded("w7r3-full"), 0);
+        // r092-f2 N2: a later load of the same model with tokens clears its warning, and only
+        // its own (a model whose id is a prefix keeps its warning).
+        note_token_guard("w7n2", &empty, true);
+        note_token_guard("w7n2-b", &empty, true);
+        assert_eq!(unguarded("w7n2"), 1);
+        note_token_guard("w7n2", &guard, true);
+        assert_eq!(unguarded("w7n2"), 0);
+        assert_eq!(unguarded("w7n2-b"), 1);
+    }
+
+    /// r092-f2 W7 N3: a guard weakened at build time is logged, one WARN per cause, naming the
+    /// model.
+    #[test]
+    fn guard_issues_are_one_warn_each_naming_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"added_tokens": [{"content": "<|im_end|>"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("tokenizer_config.json"), "{ broken").unwrap();
+        let guard = crate::special_tokens::SpecialTokenGuard::load(dir.path());
+        assert!(
+            guard.matches("<|im_end|>"),
+            "the readable file still counts"
+        );
+        let buf = LogBuf::default();
+        tracing::subscriber::with_default(buf.subscriber(), || {
+            note_token_guard("w7n3-model", &guard, true);
+        });
+        let log = buf.text();
+        let warns: Vec<&str> = log.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warns.len(), 1, "{log}");
+        assert!(warns[0].contains("w7n3-model"), "{log}");
+        assert!(warns[0].contains("tokenizer_config.json"), "{log}");
+        // r092-sp item 8 (f2 R2): the partly built guard raises the existing code, once.
+        let raised = || {
+            crate::startup::startup_warnings()
+                .iter()
+                .filter(|w| {
+                    w.code == "special_tokens_unguarded" && w.message.starts_with("'w7n3-model' ")
+                })
+                .map(|w| w.message.clone())
+                .collect::<Vec<_>>()
+        };
+        note_token_guard("w7n3-model", &guard, true);
+        let msgs = raised();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].contains("partly built"), "{msgs:?}");
+        assert!(msgs[0].contains("tokenizer_config.json"), "{msgs:?}");
+        // Switch off: nothing raised for a partial guard either.
+        note_token_guard("w7n3-off", &guard, false);
+        assert!(
+            !crate::startup::startup_warnings()
+                .iter()
+                .any(|w| w.message.starts_with("'w7n3-off' "))
+        );
+        // R12: a reload whose case changed (no tokens at all now) replaces the wording, once.
+        note_token_guard(
+            "w7n3-model",
+            &crate::special_tokens::SpecialTokenGuard::empty(),
+            true,
+        );
+        let msgs = raised();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].contains("no special-token strings"), "{msgs:?}");
+        note_token_guard("w7n3-model", &guard, true);
+        let msgs = raised();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].contains("partly built"), "{msgs:?}");
+        // A later fully built guard of the same model clears it (f2 N2).
+        let full = crate::special_tokens::SpecialTokenGuard::new(["<|im_end|>"]);
+        note_token_guard("w7n3-model", &full, true);
+        assert!(raised().is_empty());
+    }
+
+    /// r092-sp item 8: a matcher that failed to build (non-empty main guard, output matcher
+    /// missing) is a partly built guard too.
+    #[test]
+    fn a_failed_output_matcher_raises_the_unguarded_code() {
+        let guard = crate::special_tokens::SpecialTokenGuard::with_output_limit_for_test(
+            ["<|im_end|>", "<think>"],
+            0,
+        );
+        assert!(!guard.is_empty());
+        assert!(!guard.issues().is_empty());
+        note_token_guard("r092sp-i8", &guard, true);
+        assert!(crate::startup::startup_warnings().iter().any(|w| {
+            w.code == "special_tokens_unguarded"
+                && w.message.starts_with("'r092sp-i8' ")
+                && w.message.contains("output matcher")
+        }));
+    }
+
+    /// W7: the chat context carries the record's special-token guard while
+    /// `neutralize_special_tokens` is on (the default), and an empty one when it is off.
+    #[tokio::test]
+    async fn chat_context_token_guard_follows_the_switch() {
+        for on in [true, false] {
+            let mut config = make_config(&[("qwen3-8b", 5.5)], 22.5);
+            config.neutralize_special_tokens = on;
+            let mm = ModelManager::new(config, Arc::new(MockEngineFactory::default()))
+                .await
+                .unwrap();
+            mm.load_model("qwen3-8b").await.unwrap();
+            mm.write_models("test")
+                .get_mut("qwen3-8b")
+                .unwrap()
+                .token_guard = Arc::new(crate::special_tokens::SpecialTokenGuard::new([
+                "<|im_end|>",
+            ]));
+            let ctx = mm.get_chat_context("qwen3-8b").unwrap();
+            assert_eq!(ctx.token_guard.matches("<|im_end|>"), on, "switch {on}");
+        }
     }
 
     /// `get_chat_context` surfaces the same errors as `get_handle`.
@@ -19214,6 +20979,71 @@ pub(crate) mod tests {
         mm
     }
 
+    /// Fix round m1: the W3 probe (`on_demand_upfront_refusal`) is a pure verdict — a busy-blocked
+    /// probe logs nothing and does not move `load_refusals_total{reason="busy"}`; the load
+    /// itself still counts its refusal once.
+    #[tokio::test]
+    async fn the_w3_probe_does_not_count_a_busy_refusal() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+        let mm = busy_rule_fixture().await;
+        let (pa, pb) = (hold_busy(&mm, "a"), hold_busy(&mm, "b"));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            assert!(
+                mm.on_demand_upfront_refusal("incoming").is_none(),
+                "busy is not never"
+            );
+        });
+        assert!(
+            !handle.render().contains("reason=\"busy\""),
+            "{}",
+            handle.render()
+        );
+        drop((pa, pb));
+    }
+
+    /// Fix round M1: while another model is mid-load (its reservation in the tracker, not
+    /// credited by `max_reclaimable`), the W3 probe gives no early "can never fit".
+    #[tokio::test]
+    async fn the_w3_probe_says_nothing_while_another_model_is_loading() {
+        let gate = Arc::new(lifecycle::LoadGate::default());
+        let mut config = make_config(&[("a", 6.0), ("m", 6.0)], 10.0);
+        config.models.get_mut("m").unwrap().policy.load = config::LoadPolicy::OnDemand;
+        let mm = Arc::new(
+            ModelManager::new(
+                config,
+                Arc::new(MockEngineFactory {
+                    load_gate: Some(Arc::clone(&gate)),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        let load = tokio::spawn({
+            let mm = Arc::clone(&mm);
+            async move { mm.load_model("a").await }
+        });
+        for _ in 0..400 {
+            if mm.is_loading("a") && mm.metrics_snapshot().used_vram_gb > 0.0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            mm.is_loading("a"),
+            "a is mid-load with its reservation booked"
+        );
+        assert!(
+            mm.on_demand_upfront_refusal("m").is_none(),
+            "no false 'can never fit' while a load is under way"
+        );
+        assert!(!mm.on_demand_early_failure_pending("m"));
+        gate.release();
+        load.await.unwrap().unwrap();
+    }
+
     /// A held admission permit makes `id` look genuinely busy (`active() == 1`).
     fn hold_busy(mm: &ModelManager, id: &str) -> tokio::sync::OwnedSemaphorePermit {
         let guard = mm.read_models("test");
@@ -19429,6 +21259,78 @@ pub(crate) mod tests {
         );
         assert!(mm.metrics_snapshot().used_vram_gb.abs() < 1e-9);
         mm.load_model("whisper-stt-ov").await.unwrap();
+    }
+
+    /// X2 (r092-adm item 6): a forced unload of a vision model whose generation runs past the
+    /// drain deadline aborts it (the client gets `model_unloading`), reports it in `aborted`,
+    /// and returns soon after the deadline with the memory released — instead of waiting for the
+    /// generation to finish (here 60 s).
+    #[tokio::test]
+    async fn forced_unload_of_a_vision_model_aborts_its_running_generation() {
+        let mm = make_mm(&[("qwen-vlm-a", 2.0)], 22.5).await;
+        mm.load_model("qwen-vlm-a").await.unwrap();
+        mm.set_evict_drain_deadline_for_test(Duration::from_millis(200));
+        let (tok_tx, mut tok_rx) = crate::streaming::stream_channel();
+        {
+            let h = {
+                let guard = mm.read_models("test");
+                let EngineHandleKind::Vision(h) =
+                    guard.get("qwen-vlm-a").unwrap().handle.as_ref().unwrap()
+                else {
+                    panic!("qwen-vlm-a must be a vision mock");
+                };
+                h.clone()
+            };
+            let submitted = h
+                .generate(
+                    vec![serde_json::json!({
+                        "role": "user",
+                        "content": crate::vlm_engine::MOCK_VLM_LONG_STREAM,
+                    })],
+                    vec![],
+                    None,
+                    None,
+                    crate::ov_cb::GenParams::default(),
+                    tok_tx,
+                    Instant::now(),
+                )
+                .await;
+            assert_eq!(submitted, crate::cb_engine::SubmitResult::Submitted);
+        }
+        // The generation is running (tokens are arriving).
+        assert!(matches!(
+            tok_rx.recv().await,
+            Some(crate::streaming::StreamEvent::Token(..))
+        ));
+
+        let started = Instant::now();
+        let report = mm.evict_model_reported("qwen-vlm-a", true).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "returned at the drain deadline plus teardown, not after the 60 s generation: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.aborted, 1, "the running generation was aborted");
+        assert_eq!(
+            mm.read_models("test").get("qwen-vlm-a").unwrap().state,
+            ModelState::NotLoaded
+        );
+        assert!(
+            mm.metrics_snapshot().used_vram_gb.abs() < 1e-9,
+            "memory released"
+        );
+
+        let mut terminal_error = None;
+        while let Some(ev) = tok_rx.recv().await {
+            if let crate::streaming::StreamEvent::Error(m) = ev {
+                terminal_error = Some(m);
+            }
+        }
+        let m = terminal_error.expect("the client got an error terminal");
+        assert!(
+            m.contains(crate::handlers::error::ENGINE_SHUTDOWN_MARKER),
+            "maps to model_unloading: {m}"
+        );
     }
 
     /// D3-S1.E5: when the thread exits within the deadline a forced eviction of such an engine
@@ -19904,6 +21806,7 @@ pub(crate) mod tests {
     fn test_ram_gate_inert_on_discrete_domains() {
         let discrete = RamGate {
             avail: None,
+            raw: None,
             needed: None,
             floor: 4.0,
             ceiling: None,
@@ -19919,6 +21822,7 @@ pub(crate) mod tests {
     fn test_ram_gate_gates_and_credits_eviction_on_uma() {
         let gate = RamGate {
             avail: Some(10.0),
+            raw: Some(10.0),
             needed: Some(24.0),
             floor: 4.0,
             ceiling: None,
@@ -19941,6 +21845,7 @@ pub(crate) mod tests {
     fn test_ram_gate_caps_the_eviction_credit_at_the_machines_ram() {
         let uncapped = RamGate {
             avail: Some(40.7),
+            raw: Some(40.7),
             needed: Some(43.0),
             floor: 20.0,
             ceiling: None,
@@ -19973,6 +21878,7 @@ pub(crate) mod tests {
         assert!((os_memory::credited_avail_gb(31.0, 5.0, Some(30.0)) - 31.0).abs() < 1e-9);
         let uma = RamGate {
             avail: Some(8.0),
+            raw: Some(8.0),
             needed: Some(12.0),
             floor: 4.0,
             ceiling: Some(30.0),
@@ -20710,10 +22616,12 @@ pub(crate) mod tests {
             "{}",
             warning.message
         );
+        // (W7: a mock model has no tokenizer files, so its load adds a `special_tokens_unguarded`
+        // warning — not a preload failure.)
         assert!(
             !crate::startup::startup_warnings()
                 .iter()
-                .any(|w| w.message.contains("'c22r-vlm-a'")),
+                .any(|w| w.code != "special_tokens_unguarded" && w.message.contains("'c22r-vlm-a'")),
             "the first preload did not fail"
         );
 
@@ -21467,6 +23375,8 @@ pub(crate) mod tests {
     /// a model with no override and no template of its own; `fallback()` is never empty.
     #[test]
     fn model_files_read_text_media_override_and_fallback() {
+        const AUTO: crate::keep_specials::KeepSpecialTokens =
+            crate::keep_specials::KeepSpecialTokens::Auto;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("chat_template.jinja"), "TPL {{ messages }}").unwrap();
         std::fs::write(
@@ -21474,16 +23384,24 @@ pub(crate) mod tests {
             r#"{"eos_token": "</s>", "bos_token": "<s>"}"#,
         )
         .unwrap();
-        let text = ModelFiles::read("m", dir.path(), ModelKind::TextGen, None);
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"added_tokens": [{"id": 0, "content": "<|im_end|>", "special": true}]}"#,
+        )
+        .unwrap();
+        let text = ModelFiles::read("m", dir.path(), ModelKind::TextGen, None, AUTO);
         assert_eq!(text.template, "TPL {{ messages }}");
         assert_eq!(text.special_tokens, ("</s>".to_owned(), "<s>".to_owned()));
-        let media = ModelFiles::read("m", dir.path(), ModelKind::Embedding, None);
+        // W7: the special-token guard is read for text (and vision) models only.
+        assert!(text.token_guard.matches("<|im_end|>"));
+        let media = ModelFiles::read("m", dir.path(), ModelKind::Embedding, None, AUTO);
         assert_eq!(media.template, template::FALLBACK_TEMPLATE);
         assert_eq!(media.special_tokens.0, "</s>");
-        let over = ModelFiles::read("m", dir.path(), ModelKind::Vision, Some("OVERRIDE"));
+        assert!(media.token_guard.is_empty());
+        let over = ModelFiles::read("m", dir.path(), ModelKind::Vision, Some("OVERRIDE"), AUTO);
         assert_eq!(over.template, "OVERRIDE");
         let empty = tempfile::tempdir().unwrap();
-        let none = ModelFiles::read("m", empty.path(), ModelKind::TextGen, None);
+        let none = ModelFiles::read("m", empty.path(), ModelKind::TextGen, None, AUTO);
         assert_eq!(none.template, template::FALLBACK_TEMPLATE);
         assert!(!ModelFiles::fallback().template.is_empty());
     }
@@ -21536,6 +23454,15 @@ pub(crate) mod tests {
         mm.load_model("tpl-model").await.unwrap();
         let ctx = mm.get_chat_context("tpl-model").unwrap();
         assert_eq!(&*ctx.template, "LFM2 {{ messages }}");
+        // r092-rcA D4: the record knows the template is an override (it switches the vision
+        // pre-flight off, `ChatContext::template_preflight`).
+        assert!(
+            mm.read_models("test")
+                .get("tpl-model")
+                .unwrap()
+                .template_facts
+                .overridden
+        );
     }
 
     /// C8: the template a load commits is the one its pre-flight read, so removing the file after
@@ -22621,6 +24548,141 @@ pub(crate) mod tests {
         let m = mm.read_models("t");
         assert_eq!(m.get("vlm-b").unwrap().state, ModelState::Ready);
         assert_eq!(m.get("vlm-a").unwrap().state, ModelState::NotLoaded);
+    }
+
+    /// A `tracing` writer that keeps everything written, for tests that check a log line.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl LogBuf {
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + use<> {
+            let sink = self.clone();
+            tracing_subscriber::fmt()
+                .with_writer(move || sink.clone())
+                .with_ansi(false)
+                .finish()
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// r092-rcA N2: the vision load's INFO line says `template_preflight` on/off and why; an
+    /// override wins over a confirmed file check.
+    #[test]
+    fn the_vision_preflight_line_names_the_state_and_the_reason() {
+        use template::GenaiTemplateCheck::{Confirmed, ProcessorTemplate};
+        let buf = LogBuf::default();
+        tracing::subscriber::with_default(buf.subscriber(), || {
+            log_template_preflight("vlm-on", false, Confirmed);
+            log_template_preflight("vlm-proc", false, ProcessorTemplate);
+            log_template_preflight("vlm-over", true, Confirmed);
+        });
+        let log = buf.text();
+        let line = |id: &str| {
+            log.lines()
+                .find(|l| l.contains(&format!("model_id=\"{id}\"")))
+                .unwrap_or_else(|| panic!("{id}: {log}"))
+                .to_owned()
+        };
+        assert!(
+            line("vlm-on").contains("template_preflight=\"on\""),
+            "{log}"
+        );
+        assert!(line("vlm-on").contains("rt_info"), "{log}");
+        assert!(
+            line("vlm-proc").contains("template_preflight=\"off\""),
+            "{log}"
+        );
+        assert!(line("vlm-proc").contains("processor_config.json"), "{log}");
+        assert!(
+            line("vlm-over").contains("template_preflight=\"off\""),
+            "{log}"
+        );
+        assert!(line("vlm-over").contains("override"), "{log}");
+        assert!(log.lines().all(|l| l.contains("INFO")), "{log}");
+    }
+
+    /// H8 / LFO P6c: a GPU/NPU model with `vram_gb: 0.0` on a budgeted domain logs one WARN naming
+    /// the model; a CPU model, a real footprint or an ungated domain (`total_vram_gb: 0.0`, or no
+    /// budget at all) log nothing.
+    #[test]
+    fn vram_gb_zero_on_a_gated_domain_warns_once_at_registration() {
+        let buf = LogBuf::default();
+        let warned = tracing::subscriber::with_default(buf.subscriber(), || {
+            [
+                warn_if_vram_ungated("gpu-zero", 0.0, "GPU.1", "GPU.1", Some(22.5)),
+                warn_if_vram_ungated("npu-zero", 0.0, "NPU", "system", Some(17.0)),
+                warn_if_vram_ungated("cpu-zero", 0.0, "CPU", "system", Some(17.0)),
+                warn_if_vram_ungated("gpu-real", 4.0, "GPU.1", "GPU.1", Some(22.5)),
+                warn_if_vram_ungated("gpu-off", 0.0, "GPU.1", "GPU.1", Some(0.0)),
+                warn_if_vram_ungated("gpu-none", 0.0, "GPU", "GPU", None),
+            ]
+        });
+        assert_eq!(warned, [true, true, false, false, false, false]);
+        let log = buf.text();
+        assert_eq!(log.matches("WARN").count(), 2, "{log}");
+        assert!(log.contains("gpu-zero"), "{log}");
+        assert!(log.contains("npu-zero"), "{log}");
+        assert!(log.contains("not VRAM-gated"), "{log}");
+        for quiet in ["cpu-zero", "gpu-real", "gpu-off", "gpu-none"] {
+            assert!(!log.contains(quiet), "{quiet}: {log}");
+        }
+    }
+
+    /// H8 (R5): both registration paths call the warning — startup (`ModelManager::new`) and
+    /// `add_model` — once each, for the `vram_gb: 0.0` model only, and the model still registers.
+    #[tokio::test]
+    async fn registration_paths_warn_for_an_ungated_gpu_model() {
+        let buf = LogBuf::default();
+        let _log = tracing::subscriber::set_default(buf.subscriber());
+        let models = tempfile::tempdir().unwrap();
+        // `add_model` checks the real filesystem for the model directory.
+        std::fs::create_dir(models.path().join("gpu-added")).unwrap();
+        let mut cfg = make_config(&[("gpu-zero", 0.0), ("gpu-real", 4.0)], 16.0);
+        cfg.device = "GPU.1".to_owned();
+        cfg.models_dir = models.path().to_path_buf();
+        let mm = ModelManager::new(cfg, Arc::new(MockEngineFactory::default()))
+            .await
+            .unwrap();
+        // h1 N3: only the warning lines are inspected (another line may name a model), and the
+        // subscriber is thread-local: `#[tokio::test]` runs every task of this test on this
+        // thread (current-thread runtime), so a warning from a spawned task is captured too.
+        let warnings = |log: &str| -> Vec<String> {
+            log.lines()
+                .filter(|l| l.contains("not VRAM-gated"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let log = buf.text();
+        let w = warnings(&log);
+        assert_eq!(w.len(), 1, "{log}");
+        assert!(w[0].contains("WARN") && w[0].contains("gpu-zero"), "{log}");
+        assert!(!w.iter().any(|l| l.contains("gpu-real")), "{log}");
+        assert!(mm.read_models("t").contains_key("gpu-zero"));
+
+        // The load that follows registration is not what this test is about (its outcome is
+        // ignored); the warning comes from the registration before it.
+        let _ = mm
+            .add_model(
+                "gpu-added".to_owned(),
+                0.0,
+                None,
+                config::ModelPolicy::default(),
+            )
+            .await;
+        let log = buf.text();
+        let w = warnings(&log);
+        assert_eq!(w.len(), 2, "{log}");
+        assert!(w[1].contains("WARN") && w[1].contains("gpu-added"), "{log}");
     }
 
     /// A model's ratchet directory is under the ratchet root, named after the id
@@ -24552,6 +26614,21 @@ pub(crate) mod tests {
         assert!(!res.loading);
     }
 
+    /// r092-adm item 9: a requested model that is already being loaded (by another session) is
+    /// awaited — `requested`, `loading: true` — not reported as `substituted` with its own id
+    /// (the dry-run counts its own reservation against a second copy).
+    #[tokio::test]
+    async fn test_resolve_realtime_llm_awaits_a_requested_model_already_loading() {
+        let mm = Arc::new(make_mm(&[("model-a", 8.0)], 10.0).await);
+        mm.set_state_for_test("model-a", ModelState::Loading);
+
+        let res = mm.resolve_realtime_llm(Some("model-a"));
+        assert_eq!(
+            (res.model_id.as_str(), res.source, res.reason, res.loading),
+            ("model-a", "requested", None, true)
+        );
+    }
+
     /// D5 step 3: when the requested model can't be granted (it would evict
     /// a protected model) but another Ready model clears the
     /// viable-minimum floor (the default "any `text_gen`/vision" floor, no
@@ -26253,6 +28330,43 @@ pub(crate) mod tests {
             matches!(err, ModelError::WrongKind(_)),
             "a VLM on a text-only endpoint must be WrongKind, got {err:?}"
         );
+        // r092-rcA W2: `/v1/completions` names the route that serves the kind, as chat does.
+        let ModelError::WrongKind(msg) = mm.get_text_context("qwen-vlm-8b").unwrap_err() else {
+            panic!("not WrongKind");
+        };
+        assert!(msg.ends_with("use POST /v1/chat/completions"), "{msg}");
+    }
+
+    /// r092-rcA W2: an on-demand or loaded speech-to-text model on `/v1/completions` is refused
+    /// naming its own route.
+    #[tokio::test]
+    async fn text_context_refusal_names_the_serving_route() {
+        let mm = make_mm(&[("whisper-stt", 1.0)], 22.5).await;
+        mm.load_model("whisper-stt").await.unwrap();
+        let ModelError::WrongKind(msg) = mm.get_text_context("whisper-stt").unwrap_err() else {
+            panic!("not WrongKind");
+        };
+        assert_eq!(
+            msg,
+            "model 'whisper-stt' is a speech-to-text model — this endpoint serves \
+             text-generation models only; use POST /v1/audio/transcriptions"
+        );
+    }
+
+    /// r092-rcA R10: an NPU text model is not called a wrong kind — the message says the
+    /// endpoint is not served for NPU models and names the chat route.
+    #[tokio::test]
+    async fn text_context_refusal_for_an_npu_model_says_so() {
+        let mm = make_mm(&[("mock-npu-llm", 1.0)], 22.5).await;
+        mm.load_model("mock-npu-llm").await.unwrap();
+        let ModelError::WrongKind(msg) = mm.get_text_context("mock-npu-llm").unwrap_err() else {
+            panic!("not WrongKind");
+        };
+        assert_eq!(
+            msg,
+            "model 'mock-npu-llm' is a text-generation model on the NPU — this endpoint is not \
+             served for NPU models; use POST /v1/chat/completions"
+        );
     }
 
     /// A Ready VLM appears in the metrics snapshot with the VLM concurrency cap.
@@ -26341,7 +28455,7 @@ pub(crate) mod tests {
     }
 
     /// The real `GenAI` text of a KV-cache free-memory refusal (0.8.4 D-01, B60).
-    const GENAI_BUDGET_ERR: &str = "ov_cb_create failed: Check 'budget_in_bytes <= \
+    pub(crate) const GENAI_BUDGET_ERR: &str = "ov_cb_create failed: Check 'budget_in_bytes <= \
         total_available_memory' failed at /home/jenkins/agent/workspace/private-ci/ie/build-linux/\
         openvino.genai/src/cpp/src/continuous_batching/cache/cache_orchestrator.hpp:759";
 
@@ -26633,7 +28747,7 @@ pub(crate) mod tests {
 
     /// A three-device fleet (dGPU + iGPU + CPU). The dGPU keeps its own VRAM
     /// domain; the iGPU and CPU share the `system` domain.
-    fn fleet_inventory() -> DeviceInventory {
+    pub(crate) fn fleet_inventory() -> DeviceInventory {
         DeviceInventory::from_devices(vec![
             dev("GPU.1", DeviceKind::DiscreteGpu),
             dev("GPU.0", DeviceKind::IntegratedGpu),
@@ -26657,13 +28771,32 @@ pub(crate) mod tests {
         );
     }
 
+    /// r092-nf: plays the host's `MemTotal` for this test's thread ([`TEST_MEM_TOTAL_GB`], the
+    /// static ceiling of the `system` domain) until dropped.
+    pub(crate) struct FakeMemTotal(Option<f64>);
+
+    impl FakeMemTotal {
+        /// Play `gb` as this thread's `MemTotal` until the guard drops.
+        pub(crate) fn set(gb: f64) -> Self {
+            Self(TEST_MEM_TOTAL_GB.with(|c| c.replace(Some(gb))))
+        }
+    }
+
+    impl Drop for FakeMemTotal {
+        /// Restores what was there before.
+        fn drop(&mut self) {
+            TEST_MEM_TOTAL_GB.with(|c| c.set(self.0));
+        }
+    }
+
     /// 0.9.1 C2: plays the host's `MemAvailable` for this test's thread (the `system` domain's
     /// live RAM gate, [`TEST_LIVE_AVAIL_GB`]) until dropped, so a test of domain arithmetic does
     /// not pass or fail with the RAM the box running it has free.
-    struct FakeLiveAvail(Option<f64>);
+    pub(crate) struct FakeLiveAvail(Option<f64>);
 
     impl FakeLiveAvail {
-        fn set(gb: f64) -> Self {
+        /// Play `gb` as this thread's `MemAvailable` until the guard drops.
+        pub(crate) fn set(gb: f64) -> Self {
             Self(TEST_LIVE_AVAIL_GB.with(|c| c.replace(Some(gb))))
         }
     }
@@ -28368,5 +30501,31 @@ mod v5_sampling_tests {
         std::fs::write(t.join("generation_config.json"), SAMPLES).unwrap();
         let files = RegistrationFiles::read(&MockEngineFactory::default(), &t, &entry);
         assert!(files.file_sampling.samples_with_temperature());
+        assert!(files.stt_languages.is_none(), "not an STT model");
+    }
+
+    /// r092-stt: the add/reload registration path reads an STT model's languages from its
+    /// files (no load), like the startup path; other kinds get none.
+    #[tokio::test]
+    async fn registration_reads_stt_languages_from_files() {
+        use crate::pipelines::stt::per_model_language_tests::{fixture, lang_to_id_json};
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path(), "w-stt", &lang_to_id_json(99));
+        fixture(dir.path(), "embed-x", &lang_to_id_json(99));
+        let entry = config::ModelEntry::default();
+        let files = RegistrationFiles::read(
+            &MockEngineFactory::default(),
+            &dir.path().join("w-stt"),
+            &entry,
+        );
+        let langs = files.stt_languages.expect("STT model has languages").codes;
+        assert_eq!(langs.len(), 99);
+        assert!(!langs.iter().any(|c| c == "yue"));
+        let files = RegistrationFiles::read(
+            &MockEngineFactory::default(),
+            &dir.path().join("embed-x"),
+            &entry,
+        );
+        assert!(files.stt_languages.is_none());
     }
 }

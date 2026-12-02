@@ -455,6 +455,9 @@ pub fn spawn_decision_engine(
     let thread = std::thread::Builder::new()
         .name(format!("decide-engine-{model_id_owned}"))
         .spawn(move || {
+            // W6a: own altstack so a stack overflow here is still reported.
+            #[cfg(target_os = "linux")]
+            crate::crash_handler::prepare_engine_thread();
             tracing::info!(model_id = model_id_owned, kind = ModelKind::Decision.label(), device, "decision engine thread started");
             while let Some(DecideCommand::Decide { prompts, widths, reply, started_at, turn }) = rx.blocking_recv() {
                 metrics.request_accepted(Modality::Text);

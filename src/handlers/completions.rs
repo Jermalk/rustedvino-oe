@@ -15,8 +15,8 @@
 //
 // We target the OpenAI spec, not stormVINO (which has no such route). Supported:
 // `prompt` as a string or an array of strings (→ one choice each), `max_tokens`
-// (OpenAI default 16), `stream`. Unsupported request params (n, echo, suffix,
-// logprobs, best_of, stop, token-id prompts) are silently ignored by serde —
+// (OpenAI default 16), `stream`, `stop` (character-exact, r092-rcB D1). Unsupported
+// request params (n, echo, suffix, logprobs, best_of, token-id prompts) are silently ignored by serde —
 // accept-and-ignore keeps drop-in clients working rather than 400-ing them.
 // ============================================================
 
@@ -36,8 +36,8 @@ use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 
 use super::chat::{
-    StreamOptions, Usage, clamp_max_tokens, drain_channel, gate_prompt, next_response_seq,
-    parse_stop, spawn_mock_generation, unix_now, usage_for, usage_sse_event,
+    StreamOptions, Usage, clamp_max_tokens, drain_channel_until, gate_prompt, next_response_seq,
+    parse_stop, spawn_mock_generation, stop_finish, unix_now, usage_for, usage_sse_event,
     validate_sampling_params, zero_token_budget_error,
 };
 use std::sync::Arc;
@@ -101,7 +101,8 @@ pub struct CompletionRequest {
     pub top_k: Option<usize>,
     /// Deterministic seed. When set, makes sampling reproducible.
     pub seed: Option<u64>,
-    /// Stop sequence(s): a string or an array of strings.
+    /// Stop sequence(s): a string or an array of strings. `text` ends right before
+    /// the first one, character-exact, never containing it (r092-rcB D1).
     pub stop: Option<serde_json::Value>,
 
     // ---- Known-but-unsupported params (rejected with 400, not silently dropped).
@@ -419,6 +420,8 @@ async fn completions_ready(
         // G1 structured output is chat-only (per OpenAI); legacy completions
         // stay free-form.
         json_schema: None,
+        // r092-sp R4: no keep-specials decode here (`keep_specials: false`): the raw text keeps
+        // the 0.9.1 decode, special-token markers skipped.
         ..GenParams::default()
     };
     super::chat::apply_sampling_profile(
@@ -463,6 +466,7 @@ async fn completions_ready(
             include_usage,
             state.model_manager.clone(),
             device_lease,
+            &gen_params.stop,
         );
     }
 
@@ -471,7 +475,15 @@ async fn completions_ready(
     // its generation is fully drained, not merely submitted.
     let (rxs, _device_leases): (Vec<TokenReceiver>, Vec<crate::admission::WorkLease>) =
         receivers.into_iter().unzip();
-    collect_completions(rxs, &id, &req.model, created, state.model_manager.as_ref()).await
+    collect_completions(
+        rxs,
+        &id,
+        &req.model,
+        created,
+        state.model_manager.as_ref(),
+        &gen_params.stop,
+    )
+    .await
 }
 
 /// Submit each prompt to the engine (or the mock generator) and return one
@@ -595,13 +607,15 @@ async fn submit_prompts(
 }
 
 /// Drain every prompt's stream and assemble the non-streaming `text_completion`
-/// object, summing token usage across all choices.
+/// object, summing token usage across all choices. Each choice's text is cut at the first of
+/// the request's `stops` (r092-rcB D1, character-exact; usage stays the engine's count).
 async fn collect_completions(
     receivers: Vec<TokenReceiver>,
     id: &str,
     model: &str,
     created: u64,
     mm: Option<&Arc<ModelManager>>,
+    stops: &[String],
 ) -> Response {
     let mut choices = Vec::with_capacity(receivers.len());
     let mut prompt_total = 0usize;
@@ -609,7 +623,17 @@ async fn collect_completions(
     let mut reasoning_total = 0usize;
 
     for (index, rx) in receivers.into_iter().enumerate() {
-        let drained = match drain_channel(rx).await {
+        // r092-rcB P1: with a client stop the drain ends at the token that completes it (its
+        // receiver dropped, so the engine stops); usage counts the tokens received until then.
+        let mut detector = crate::stop_trim::StopTrimmer::new(stops);
+        let drained = match drain_channel_until(rx, |tok, _| {
+            detector.as_mut().is_some_and(|t| {
+                t.push(tok);
+                t.stopped()
+            })
+        })
+        .await
+        {
             Ok(d) => d,
             // T6.2: scrub raw C++ engine text; OOM → retryable 503 + poison-flag.
             Err(e) => return inference_error_from_text(mm, model, &e),
@@ -617,11 +641,20 @@ async fn collect_completions(
         prompt_total += drained.prompt_tokens;
         completion_total += drained.completion_tokens;
         reasoning_total += drained.reasoning_tokens.min(drained.completion_tokens);
+        let (text, trimmed) = crate::stop_trim::StopTrimmer::trim_whole(stops, &drained.content);
+        let engine_finish = (!drained.cut).then_some(drained.finish);
+        let finish = stop_finish(
+            trimmed || drained.cut,
+            engine_finish,
+            model,
+            "completions",
+            false,
+        );
         choices.push(CompletionChoice {
             index: u32::try_from(index).unwrap_or(u32::MAX),
-            text: drained.content,
+            text,
             logprobs: None,
-            finish_reason: Some(drained.finish.as_openai()),
+            finish_reason: Some(finish.as_openai()),
         });
     }
 
@@ -652,11 +685,67 @@ struct CompletionScanState {
     /// effect (mirrors `chat::ScanState::device_lease`).
     #[allow(dead_code)]
     device_lease: crate::admission::WorkLease,
+    /// r092-rcB D1: the request's stop strings, cut character-exact on the streamed `text`;
+    /// `None` without a usable stop (events pass through untouched, no hold-back).
+    stops: Option<crate::stop_trim::StopTrimmer>,
+    /// The model id, for the stop-cut log line.
+    model: String,
+    /// A client stop cut the reply mid-stream: the response ends at once (r092-rcB P1).
+    ended: bool,
+}
+
+impl CompletionScanState {
+    /// One event through the stop trimmer (after the usage counting, which sees the raw
+    /// event): a `Token` becomes its safe-to-emit text (dropped when empty); the held tail goes
+    /// out before the terminal `Done` / `Error`; a cut reply's `Done` carries `Stop`.
+    fn trim(&mut self, event: StreamEvent) -> Vec<StreamEvent> {
+        let Some(t) = &mut self.stops else {
+            return vec![event];
+        };
+        let tail = |t: &mut crate::stop_trim::StopTrimmer| {
+            let s = t.finish();
+            (!s.is_empty()).then_some(StreamEvent::Token(s, 0))
+        };
+        match event {
+            StreamEvent::Token(tok, n) => {
+                let s = t.push(&tok);
+                let mut out = Vec::new();
+                if !s.is_empty() {
+                    out.push(StreamEvent::Token(s, n));
+                }
+                // r092-rcB P1 (owner): a stop completed here ends the reply at once (usage =
+                // the tokens received so far, this one included).
+                if t.stopped() {
+                    self.ended = true;
+                    let reason = stop_finish(true, None, &self.model, "completions", true);
+                    out.push(StreamEvent::Done(reason));
+                }
+                out
+            }
+            StreamEvent::Done(reason) => {
+                let mut out: Vec<StreamEvent> = tail(t).into_iter().collect();
+                let reason =
+                    stop_finish(t.stopped(), Some(reason), &self.model, "completions", true);
+                out.push(StreamEvent::Done(reason));
+                out
+            }
+            StreamEvent::Error(e) => {
+                let mut out: Vec<StreamEvent> = tail(t).into_iter().collect();
+                out.push(StreamEvent::Error(e));
+                out
+            }
+            other => vec![other],
+        }
+    }
 }
 
 /// Build the streaming SSE response for a single prompt: a run of
 /// `text_completion` chunks, then a final finish chunk, an optional usage
-/// chunk (when `include_usage`), then `[DONE]`.
+/// chunk (when `include_usage`), then `[DONE]`. `stops`: the request's stop strings as the
+/// engine got them, cut character-exact on the streamed text (r092-rcB D1).
+// One more distinct input (the stop list) than the lint's 7; a params struct would only
+// relocate the same fields for this single call site.
+#[allow(clippy::too_many_arguments)]
 fn completion_stream(
     rx: TokenReceiver,
     id: String,
@@ -665,67 +754,72 @@ fn completion_stream(
     include_usage: bool,
     mm: Option<Arc<ModelManager>>,
     device_lease: crate::admission::WorkLease,
+    stops: &[String],
 ) -> Response {
     // `errored` is latched by a mid-stream Error — the error arm emits the
     // full terminal sequence itself, and the flag suppresses the engine's
     // trailing Done(Stop) (T3.2; mirrors the chat path's ScanState).
     // `until_done`: the stream ends at the terminal `Done` (0.9.1 S1 — a stalled engine never
     // closes its sender).
-    let token_stream = crate::streaming::until_done(rx)
-        .scan(
-            CompletionScanState {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                reasoning_tokens: 0,
-                errored: false,
-                device_lease,
-            },
-            |state, event| {
-                // Capture whether an Error had already been emitted BEFORE
-                // this event, so the converter can suppress the Done that
-                // follows it.
-                let was_errored = state.errored;
-                match &event {
-                    crate::streaming::StreamEvent::PromptTokens(n) => state.prompt_tokens = *n,
-                    crate::streaming::StreamEvent::Token(t, new_tokens) if !t.is_empty() => {
-                        // Sum the engine's own reported token count, not 1 per
-                        // event — see the identical fix in chat.rs's
-                        // ScanState::process (the project's internal engineering log 2026-07-19).
-                        state.completion_tokens += *new_tokens;
-                    }
-                    // The engine's exact total replaces the running chunk sum.
-                    crate::streaming::StreamEvent::CompletionTokens(n) => {
-                        state.completion_tokens = *n;
-                    }
-                    crate::streaming::StreamEvent::ReasoningTokens(n) => {
-                        state.reasoning_tokens = *n;
-                    }
-                    crate::streaming::StreamEvent::Error(_) => state.errored = true,
-                    _ => {}
-                }
-                std::future::ready(Some((
+    // r092-rcB P1: ... or right after a client stop cut the reply (`ended`), the receiver
+    // dropped so the engine stops.
+    let state = CompletionScanState {
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        reasoning_tokens: 0,
+        errored: false,
+        device_lease,
+        stops: crate::stop_trim::StopTrimmer::new(stops),
+        model: model.clone(),
+        ended: false,
+    };
+    let token_stream = crate::streaming::frames_until_end(rx, state, move |state, event| {
+        // Capture whether an Error had already been emitted BEFORE
+        // this event, so the converter can suppress the Done that
+        // follows it.
+        let was_errored = state.errored;
+        match &event {
+            crate::streaming::StreamEvent::PromptTokens(n) => state.prompt_tokens = *n,
+            crate::streaming::StreamEvent::Token(t, new_tokens) if !t.is_empty() => {
+                // Sum the engine's own reported token count, not 1 per
+                // event — see the identical fix in chat.rs's
+                // ScanState::process (the project's internal engineering log 2026-07-19).
+                state.completion_tokens += *new_tokens;
+            }
+            // The engine's exact total replaces the running chunk sum.
+            crate::streaming::StreamEvent::CompletionTokens(n) => {
+                state.completion_tokens = *n;
+            }
+            crate::streaming::StreamEvent::ReasoningTokens(n) => {
+                state.reasoning_tokens = *n;
+            }
+            crate::streaming::StreamEvent::Error(_) => state.errored = true,
+            _ => {}
+        }
+        let counts = (
+            state.prompt_tokens,
+            state.completion_tokens,
+            state.reasoning_tokens,
+        );
+        let frames: Vec<Result<Event, Infallible>> = state
+            .trim(event)
+            .into_iter()
+            .flat_map(|event| {
+                completion_event_to_sse(
                     event,
-                    (
-                        state.prompt_tokens,
-                        state.completion_tokens,
-                        state.reasoning_tokens,
-                    ),
+                    &id,
+                    &model,
+                    created,
+                    counts,
+                    include_usage,
                     was_errored,
-                )))
-            },
-        )
-        .flat_map(move |(event, counts, was_errored)| {
-            futures_util::stream::iter(completion_event_to_sse(
-                event,
-                &id,
-                &model,
-                created,
-                counts,
-                include_usage,
-                was_errored,
-                mm.as_ref(),
-            ))
-        });
+                    mm.as_ref(),
+                )
+            })
+            .collect();
+        (frames, state.ended)
+    })
+    .flat_map(futures_util::stream::iter);
 
     Sse::new(token_stream)
         .keep_alive(KeepAlive::default())
@@ -962,7 +1056,7 @@ mod tests {
                 .unwrap();
         });
 
-        let resp = collect_completions(vec![rx], "cmpl-x", "m", 7, None).await;
+        let resp = collect_completions(vec![rx], "cmpl-x", "m", 7, None, &[]).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -1005,7 +1099,7 @@ mod tests {
                 .unwrap();
         });
 
-        let resp = collect_completions(vec![rx0, rx1], "id", "m", 0, None).await;
+        let resp = collect_completions(vec![rx0, rx1], "id", "m", 0, None, &[]).await;
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1045,6 +1139,7 @@ mod tests {
             false,
             None,
             crate::admission::WorkLease::default(),
+            &[],
         );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1097,6 +1192,7 @@ mod tests {
             false,
             None,
             crate::admission::WorkLease::default(),
+            &[],
         );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1155,6 +1251,7 @@ mod tests {
             true,
             None,
             crate::admission::WorkLease::default(),
+            &[],
         );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1214,6 +1311,7 @@ mod tests {
             true,
             None,
             crate::admission::WorkLease::default(),
+            &[],
         );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1249,7 +1347,7 @@ mod tests {
             }
             rx
         };
-        let resp = collect_completions(vec![events(), events()], "cmpl-x", "m", 0, None).await;
+        let resp = collect_completions(vec![events(), events()], "cmpl-x", "m", 0, None, &[]).await;
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1268,6 +1366,7 @@ mod tests {
             true,
             None,
             crate::admission::WorkLease::default(),
+            &[],
         );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1277,5 +1376,222 @@ mod tests {
             body.contains(r#""completion_tokens_details":{"reasoning_tokens":3}"#),
             "{body}"
         );
+    }
+
+    // ---- r092-rcB D1: character-exact client stop strings -----------------
+
+    fn d1_feed(tokens: &[&str], finish: FinishReason) -> TokenReceiver {
+        let tokens: Vec<String> = tokens.iter().map(|t| (*t).to_owned()).collect();
+        let (tx, rx) = stream_channel();
+        tokio::spawn(async move {
+            for t in tokens {
+                tx.send(StreamEvent::Token(t, 1)).await.unwrap();
+            }
+            tx.send(StreamEvent::Done(finish)).await.unwrap();
+        });
+        rx
+    }
+
+    /// A streamed body's `(text, finish_reason, usage.completion_tokens, [DONE] count, empty
+    /// text chunks)`.
+    fn d1_sse(body: &str) -> (String, String, Option<u64>, usize, usize) {
+        let (mut text, mut finish, mut usage, mut done, mut empty) =
+            (String::new(), String::new(), None, 0, 0);
+        for line in body.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            if data.trim() == "[DONE]" {
+                done += 1;
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(data.trim()).unwrap();
+            if let Some(t) = v["choices"][0]["text"].as_str() {
+                text.push_str(t);
+                if t.is_empty() && v["choices"][0]["finish_reason"].is_null() {
+                    empty += 1;
+                }
+            }
+            if let Some(f) = v["choices"][0]["finish_reason"].as_str() {
+                finish = f.to_owned();
+            }
+            if let Some(n) = v["usage"]["completion_tokens"].as_u64() {
+                usage = Some(n);
+            }
+        }
+        (text, finish, usage, done, empty)
+    }
+
+    async fn d1_stream(
+        tokens: &[&str],
+        finish: FinishReason,
+        stops: &[&str],
+    ) -> (String, String, Option<u64>, usize, usize) {
+        let stops: Vec<String> = stops.iter().map(|s| (*s).to_owned()).collect();
+        let resp = completion_stream(
+            d1_feed(tokens, finish),
+            "cmpl-x".to_owned(),
+            "m".to_owned(),
+            0,
+            true,
+            None,
+            crate::admission::WorkLease::default(),
+            &stops,
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        d1_sse(std::str::from_utf8(&bytes).unwrap())
+    }
+
+    async fn d1_buffered(
+        tokens: &[&str],
+        finish: FinishReason,
+        stops: &[&str],
+    ) -> serde_json::Value {
+        let stops: Vec<String> = stops.iter().map(|s| (*s).to_owned()).collect();
+        let resp =
+            collect_completions(vec![d1_feed(tokens, finish)], "id", "m", 0, None, &stops).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// `text` ends right before the first stop in both modes; a cut reply is `stop` (also over
+    /// the engine's `length`), usage stays the engine's count, the stream ends cleanly with no
+    /// empty text chunks for held-back pieces; an uncut reply's held tail is flushed.
+    #[tokio::test]
+    async fn d1_completions_stop_is_cut_exactly_in_both_stream_modes() {
+        let tokens = ["Hello", ",", " world", "!"];
+        // `used`: tokens received up to and including the one completing the stop (P1).
+        for (stops, finish, want, want_finish, used) in [
+            (vec!["wor"], FinishReason::Stop, "Hello, ", "stop", 3),
+            (vec!["o, w"], FinishReason::Length, "Hell", "stop", 3),
+            (
+                vec!["zzz", "ld!"],
+                FinishReason::Stop,
+                "Hello, wor",
+                "stop",
+                4,
+            ),
+            (
+                vec!["!?"],
+                FinishReason::Length,
+                "Hello, world!",
+                "length",
+                4,
+            ),
+        ] {
+            let (text, f, usage, done, empty) = d1_stream(&tokens, finish, &stops).await;
+            assert_eq!(
+                (text.as_str(), f.as_str(), usage, done, empty),
+                (want, want_finish, Some(used), 1, 0),
+                "stream, stops {stops:?}"
+            );
+            let json = d1_buffered(&tokens, finish, &stops).await;
+            assert_eq!(json["choices"][0]["text"], want, "{json}");
+            assert_eq!(json["choices"][0]["finish_reason"], want_finish, "{json}");
+            assert_eq!(json["usage"]["completion_tokens"], used, "{json}");
+        }
+    }
+
+    /// End to end on the mock engine: the request's `stop` reaches the cut.
+    #[tokio::test]
+    async fn d1_mock_completion_request_stop_is_honoured() {
+        use crate::app_state::AppState;
+        use axum::extract::State;
+
+        for stream in [false, true] {
+            let req: CompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "prompt": "hi", "stream": stream, "stop": "VI"
+            }))
+            .unwrap();
+            let resp = completions(State(AppState::new()), JsonBody(req)).await;
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            let (text, finish) = if stream {
+                let (t, f, _, _, _) = d1_sse(&body);
+                (t, f)
+            } else {
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                (
+                    json["choices"][0]["text"].as_str().unwrap().to_owned(),
+                    json["choices"][0]["finish_reason"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            };
+            assert_eq!(
+                (text.as_str(), finish.as_str()),
+                ("Hello, I'm Rusted", "stop"),
+                "stream={stream}: {body}"
+            );
+        }
+    }
+
+    /// r092-rcB P1 (owner): a stop the engine misses (it keeps going, no `Done`) ends the
+    /// reply at the cut in both modes, and the engine's channel is closed.
+    #[tokio::test]
+    async fn fr_a_missed_stop_ends_the_completion_at_once() {
+        // r092-rp item 2: the oneshot answers whether the cut marked the channel as ended by
+        // the server (the engine then records a finished request, no disconnect line).
+        fn endless() -> (TokenReceiver, tokio::sync::oneshot::Receiver<bool>) {
+            let (tx, rx) = stream_channel();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                for t in ["Hello", ", wor", "ld and on"] {
+                    if tx.send(StreamEvent::Token(t.into(), 1)).await.is_err() {
+                        break;
+                    }
+                }
+                tx.closed().await;
+                let _ = closed_tx.send(tx.ended_by_server());
+            });
+            (rx, closed_rx)
+        }
+        let secs = std::time::Duration::from_secs(5);
+        let stops = vec!["wor".to_owned()];
+
+        let (rx, closed) = endless();
+        let resp = completion_stream(
+            rx,
+            "id".to_owned(),
+            "m".to_owned(),
+            0,
+            true,
+            None,
+            crate::admission::WorkLease::default(),
+            &stops,
+        );
+        let bytes = tokio::time::timeout(secs, axum::body::to_bytes(resp.into_body(), usize::MAX))
+            .await
+            .unwrap_or_else(|_| panic!("the stream must end at the cut"))
+            .unwrap();
+        let (text, finish, usage, done, _) = d1_sse(std::str::from_utf8(&bytes).unwrap());
+        assert_eq!(
+            (text.as_str(), finish.as_str(), usage, done),
+            ("Hello, ", "stop", Some(2), 1)
+        );
+        assert!(tokio::time::timeout(secs, closed).await.unwrap().unwrap());
+
+        let (rx, closed) = endless();
+        let resp = tokio::time::timeout(
+            secs,
+            collect_completions(vec![rx], "id", "m", 0, None, &stops),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the buffered reply must return at the cut"));
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["choices"][0]["text"], "Hello, ", "{json}");
+        assert_eq!(json["choices"][0]["finish_reason"], "stop", "{json}");
+        assert_eq!(json["usage"]["completion_tokens"], 2, "{json}");
+        assert!(tokio::time::timeout(secs, closed).await.unwrap().unwrap());
     }
 }

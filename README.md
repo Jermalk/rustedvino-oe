@@ -11,9 +11,12 @@ capability-based placement (`placement.rs`), never a hardcoded device name. See
 [Hardware & NPU notes](#hardware--npu-notes) for what runs where today.
 
 **Don't want to compile it?** Pre-built, self-contained Linux x86_64 bundles — the OpenVINO
-runtime is included, so there is nothing else to install — are on the
+runtime is included, so no OpenVINO install is needed — are on the
 **[Releases page](https://github.com/Jermalk/rustedvino-oe/releases)**. Unpack, point it at a
-model directory, run. Building from source is [Setup](#setup) below.
+model directory, run. They need glibc 2.39 or newer (Ubuntu 24.04 / Linux Mint 22 or newer); a GPU
+also needs Intel's compute runtime (OpenCL), and a service started at boot needs the user in the
+`render` group.
+Building from source is [Setup](#setup) below.
 
 **How each release is tested** — machines, test blocks, measured numbers, the test counts and what was not
 covered — is in [`TESTING.md`](TESTING.md).
@@ -67,7 +70,7 @@ included.
 | `POST /v1/systemone` — Ollama-compatible typed decisions (choice / yes-no / score) with probabilities from one prefill per question, no text generation; wire format pinned to Ollama v0.35 by fixtures generated from Ollama's own code. Needs a `kind: "decision"` model (Bespoke-Nimble-9B converted to OpenVINO; [`CONFIG.md`](CONFIG.md#decision-models-v1systemone)) | ✅ |
 | `POST /v1/audio/transcriptions` — STT via Whisper OpenVINO, including Whisper fine-tunes such as Vietnamese PhoWhisper (see [Vietnamese speech](#vietnamese-speech-phowhisper--piper)) | ✅ |
 | `POST /v1/audio/translations` — speech in any Whisper language → English text (needs a multilingual Whisper trained for translation, e.g. `large-v3`; `large-v3-turbo` isn't) | ✅ |
-| `POST /v1/audio/speech` — TTS (Coqui VITS, Piper VITS voices such as Vietnamese `vi_VN-vais1000`, `SpeechT5`; Kokoro-82M loads but is not supported for now, see below) | ✅ |
+| `POST /v1/audio/speech` — TTS (Kokoro-82M English, Coqui VITS, Piper VITS voices such as Vietnamese `vi_VN-vais1000`, `SpeechT5`; Kokoro and Piper need espeak-ng installed, see below) | ✅ |
 | `POST /v1/images/generations` — text-to-image (SDXL, FLUX.1-schnell) | ✅ |
 | `POST /v1/images/edits` — inpainting + img2img (SDXL) | ✅ |
 | `POST /tokenize` / `POST /detokenize` (text and vision models; shape in [`INTERFACE.md`](INTERFACE.md)) | ✅ |
@@ -196,12 +199,13 @@ Unit and integration tests run with `scripts/rv-cargo.sh test`. They need no GPU
   it needs a Whisper model trained for it: `whisper-large-v3` translates well, while
   `whisper-large-v3-turbo` returns untranslated text. For other target languages, transcribe and
   translate with a chat model.
-- **Kokoro-82M is not supported for now: its English speech is garbled.** The Kokoro library the
-  server uses drops some speech sounds before synthesis, among them the "wh" in *which*, *what*,
-  *when*, so words come out wrong ("which" is heard as "ich"). It still loads and answers; use
-  SpeechT5, Piper or Coqui VITS for speech you rely on. A fix will be provided in a later release.
-  Kokoro voices are also English only (US `af_*`/`am_*`, UK `bf_*`/`bm_*`); any other voice name,
-  including Kokoro's own non-English voices, silently falls back to the default English voice.
+- **Kokoro-82M speaks English only and needs espeak-ng** (tested with 1.51 and 1.52) **and the bincode
+  `voices.bin`**, not the Python package's `voices-v1.0.bin` (see
+  [Get some models](#3-get-some-models) below). Its phonemes come from espeak-ng run as a separate
+  program, US English for every voice; the earlier built-in converter, which garbled words such
+  as *which*, was replaced. Voices are US `af_*`/`am_*` and UK `bf_*`/`bm_*`; any other voice
+  name, including Kokoro's own non-English voices, silently falls back to the default English
+  voice `af_heart`.
 
 ---
 
@@ -269,6 +273,10 @@ cargo build --release -p rv          # → ./target/release/rv
 #   RV_OV_VENV=/path/to/venv/lib/python3.12/site-packages scripts/rv-cargo.sh build --release
 ```
 
+`Cargo.lock` is committed: a build uses the dependency versions the release was tested with, and a
+dependency bump is a deliberate commit of that file. Add `--locked` to a cargo command to make it fail rather than
+change the lock.
+
 ### 3. Get some models
 
 RustedVINO expects pre-converted OpenVINO IR model directories under `models_dir` — it does not
@@ -330,6 +338,8 @@ step 6):
   thinks past it ends with `finish_reason: "length"` and an empty answer, so pick an effort that
   leaves the model room, or `none` for tool-heavy work. (On gpt-oss only the analysis channel is
   budgeted; its tool calls are never cut.)
+- **Bielik v3.1 / v3.2 ignore `enable_thinking`:** their stock template reads only `reasoning_effort`,
+  so send `reasoning_effort` (for example `"high"`) to make them think.
 - **Small models are weak in Polish.** The 1.7B writes fluent English, but in Polish it makes factual and
   translation errors (for example, the wrong river for a capital city). Use a larger model when Polish
   facts matter.
@@ -423,6 +433,22 @@ for f in vi_VN-vais1000-medium.onnx vi_VN-vais1000-medium.onnx.json MODEL_CARD; 
 done
 ```
 
+**Kokoro-82M (English TTS) also needs espeak-ng.** Kokoro gets its phonemes the same way as
+Piper: from espeak-ng run as a separate program, US English (`en-us`) for every Kokoro voice,
+UK `bf_*`/`bm_*` included. At load the server phonemizes a reference sentence and refuses the
+model if espeak-ng is missing or its phonemes differ from the expected ones; the error shows
+both and how to check your version (`espeak-ng --version`). Tested with **espeak-ng 1.51 and 1.52**; another
+version may phonemize the reference differently and then refuses to load.
+
+**A Kokoro model folder** holds one ONNX model, `kokoro-v1.0.onnx` or its `kokoro-v1.0.fp16.onnx` /
+`kokoro-v1.0.int8.onnx` variant (with several, the int8 one is used, then fp16), plus the voices
+file `voices.bin` in the bincode format of the Rust Kokoro project: its
+[V1.0 release](https://github.com/mzdk100/kokoro/releases/tag/V1.0). The `voices-v1.0.bin` of the
+Python kokoro-onnx package is a numpy file and is not read: a folder with only that file refuses
+to load, with a message naming the file to use instead. With both files present, `voices.bin` is used.
+
+On Windows, Kokoro and Piper need `espeak-ng.exe` on `PATH`; this is not yet tested on Windows.
+
 #### Vietnamese speech (PhoWhisper + Piper)
 
 **Speech-to-text:** [PhoWhisper](https://huggingface.co/vinai/PhoWhisper-large) (VinAI, BSD-3-Clause)
@@ -499,7 +525,7 @@ cat > "$RUSTEDVINO_CONFIG" << EOF
   "preload": [],
   "default_placement": "auto",
   "cache_size_gb": 2.0,
-  "max_images_per_request": 4,
+  "max_images_per_request": 2,
   "admission_queue_timeout_ms": 30000,
   "on_demand_wait_secs": 0,
   "models": {},
@@ -528,7 +554,9 @@ Full field-by-field reference (all `Config` fields, per-model fields, `superviso
 **[`CONFIG.md`](CONFIG.md)**.
 
 Leaving a setting out silently takes its built-in default, and JSON cannot carry comments, so the
-shipped example configs write **every** setting out at its default and `CONFIG.md` explains each.
+shipped example configs write **every** setting out (at its default, or at a value picked on
+purpose, such as `default_placement` `"device"` in the bundle's `config.example.json`) and
+`CONFIG.md` explains each.
 To do the same for your file: `./target/release/rustedvino --print-default-config` prints all
 settings with their defaults (`--print-default-model` does it for one model stanza; replace its
 `vram_gb: 0.0`, which skips VRAM gating for the model, with its real footprint), and
@@ -676,10 +704,12 @@ alternative (Python 3.8+, stdlib only).
 rv start | stop | restart | version   # run the server by hand, and which one answers
 rv status                  # process/health/auth/models/VRAM in one report
 rv status MODEL            # one model's state and its sampling profile
+rv resolve                 # what rv would use: config, models_dir, keys file, admin key, server (never the key)
 rv list                    # registered models, plus on-disk-but-unregistered ones
 rv ps                      # loaded models only, with live KV%/in-flight counts
 rv check qwen3-8b-int4-ov  # dry-run admission check — what would loading it evict?
 rv add MODEL --vram-gb 5.5 -y   # register an on-disk model and load it
+rv pull MODEL              # (beta) download a model from Hugging Face into models_dir, then offer `rv add`; needs the rv-pull beta helper next to rv or on PATH; it ships in the Linux bundle (from source: `cargo build --release -p rv-pull`)
 rv load MODEL              # load an already-registered model
 rv unload MODEL            # evict from VRAM, stays registered
 rv deregister MODEL -y     # remove from the registry + config.json
@@ -699,13 +729,13 @@ rv sessions                # live realtime sessions   (also: rv session ID, rv s
 ```
 
 `start`, `stop`, `restart`, `version`, `resize`, `completeness`, `reload-keys`, `voice-pin`, `sessions`,
-`session` and `session-kill` exist only in the native `rv`, as do the sampling flags and `rv status MODEL`;
+`session`, `session-kill` and `resolve` exist only in the native `rv`, as do the sampling flags and `rv status MODEL`;
 the Python script covers the other commands.
 `rv add`, `rv load` (when the load would evict another model), `rv deregister`, `rv resize`, `rv preload`, `rv save-defaults` and `rv session-kill` ask for confirmation; `-y` skips the prompt, and without a terminal they refuse (exit 2) instead of guessing. `rv unload` does not prompt and has no `-y`, also with `--force` (which aborts what is still running at the drain deadline).
 `--json` gives machine-readable output where it makes sense (`status`, `list`, `ps`, `check`,
 `reload-config`, `patch`, `preload`, `completeness`, `reload-keys`, `voice-pin`, `sessions`, `metrics`,
 `version`);
-other commands accept the flag and ignore it.
+other commands accept the flag and ignore it, except `resolve`, which has no `--json`.
 
 **Forced operations** (0.9.1): `rv unload --force`, `rv deregister --force`, `rv resize --force` and
 `rv load --force` first print how many requests are running on the model (for a load: on the models
@@ -721,7 +751,8 @@ measured it, beside the server's own engine load time: `loaded in 13.1 s on GPU.
 **`rv metrics`** (0.9.1) fetches `/metrics` with rv's admin key. It prints one line per loaded
 model first, `MODEL  effective prefill ~N tok/s (p50) · decode M tok/s` (the prefill p50 comes from
 the `rustedvino_prefill_tokens_per_second` buckets, summed over `modality`, with prefix-cache hits
-included; `-` when the model has no sample yet, `unknown` against a server older than 0.9.1), then
+included; `-` when the model has no sample yet, `unknown` against a server older than 0.9.1; decode
+is `-` for embedding, reranking, STT, TTS, image and decision models, which do not decode text), then
 the raw samples, unlabelled ones included. Both figures are for the device the model is on now (rv
 reads it from `GET /v1/admin/models`): the server keeps a model's series from a device it ran on
 before. When rv cannot tell the device, it shows each device's figure with its name,
@@ -729,8 +760,9 @@ before. When rv cannot tell the device, it shows each device's figure with its n
 `TEXT`: a plain substring, not a regular expression. `key_suffix` label values are shown as `…` and
 their last 2 characters in every output. `--json` prints `{models: [...], samples: [{name, labels,
 value}]}`; each model carries `device` (`null` when rv cannot tell; then `decode_tok_s` and
-`effective_prefill_p50_tok_s` are `null` when the model has figures on more than one device) and
-every device's figures in `decode_tok_s_by_device` and `effective_prefill_p50_by_device`.
+`effective_prefill_p50_tok_s` are `null` when the model has figures on more than one device;
+`decode_tok_s` is also `null` for the kinds that do not decode text) and every device's figures in
+`decode_tok_s_by_device` and `effective_prefill_p50_by_device`.
 
 **Sampling profile** (0.9.1, CONFIG.md "Sampling profile"): `rv add` and `rv patch` take
 `--temperature`, `--top-p`, `--top-k`, `--repetition-penalty`, `--presence-penalty` and
@@ -773,7 +805,9 @@ different config than the server it talks to — set `RUSTEDVINO_CONFIG` to remo
 from that config's `keys_file` field, resolved the way the server resolves it. Admin key:
 auto-loaded from the resolved keys file, or set `RV_ADMIN_KEY` / pass `--admin-key`. A config the
 server would reject (unknown fields, bad values) does not stop `rv`: it reads only `port`,
-`models_dir`, `keys_file` and the model policies, and tolerates a UTF-8 BOM.
+`models_dir`, `keys_file` and the model policies, and tolerates a UTF-8 BOM. `rv resolve` prints
+what `rv` resolved: the config file, `models_dir`, the keys file, whether an admin key is
+available (the key itself is never printed) and the server URL.
 
 **Port:** taken from the resolved config's own `port`, else `11437`; override with `--port` or
 `RV_PORT`. The target is always `127.0.0.1` — `rv` reads the models directory and keys directly off
@@ -1110,7 +1144,7 @@ What changed in each release: **[`CHANGELOG.md`](CHANGELOG.md)**.
 
 `axum` (incl. `ws`) · `tokio` · `tower`/`tower-http` · `serde`/`serde_json` · `anyhow` · `tracing` ·
 `metrics` + `metrics-exporter-prometheus` · `minijinja` · `rubato` · `symphonia` · `image` ·
-`kokoro-tts` · `ort` · `uuid` · `sysinfo` · OpenVINO GenAI (C++ via custom bridge)
+`ort` · `uuid` · `sysinfo` · OpenVINO GenAI (C++ via custom bridge)
 
 ---
 

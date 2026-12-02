@@ -18,7 +18,8 @@ effect: running it changes nothing about how the server behaves.
     would behave differently if I deleted this line", e.g. after an upgrade that changed a
     default (a filled file keeps the old value; `--check` cannot see that).
 
---binary must be the SAME version you run (default: target/release/rustedvino). A binary
+--binary must be the SAME version you run (default: target/release/rustedvino, or in the Linux
+bundle the `rustedvino` launcher one directory above this script). A binary
 that predates `--print-default-config` is refused without being started: an older server
 ignores unknown flags and would boot a full server instead.
 
@@ -32,6 +33,16 @@ import sys
 
 
 FLAG_MARKER = b"RUSTEDVINO-TEMPLATE-FLAGS-V1-OK"  # embedded by src/main.rs
+
+
+def default_binary():
+    """target/release/rustedvino when it exists (a source tree), else the bundle's launcher:
+    the bundle ships this script as scripts/fill-config-defaults.py next to `rustedvino`."""
+    source_tree = "target/release/rustedvino"
+    if os.path.exists(source_tree):
+        return source_tree
+    bundle = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rustedvino")
+    return bundle if os.path.exists(bundle) else source_tree
 
 
 def knows_template_flags(binary):
@@ -131,13 +142,20 @@ def fill(config, global_tpl, model_tpl, with_models):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("configs", nargs="+")
-    ap.add_argument("--binary", default="target/release/rustedvino")
+    ap.add_argument(
+        "--binary",
+        default=None,
+        help="the rustedvino you run (default: target/release/rustedvino in a source tree; in the "
+        "Linux bundle, the rustedvino launcher one directory above this script)",
+    )
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--diff", action="store_true")
     ap.add_argument("--no-models", action="store_true", help="only the global settings")
     args = ap.parse_args()
 
+    if args.binary is None:
+        args.binary = default_binary()
     if not knows_template_flags(args.binary):
         sys.exit(
             f"{args.binary} does not know --print-default-config (older than 0.8.0, or not a "

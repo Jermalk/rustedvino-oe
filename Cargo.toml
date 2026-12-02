@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["tools/rv"]
+members = ["tools/rv", "tools/rv-pull"]
 # default-members: bare `cargo build`/`test`/`clippy` (no -p/--workspace) only
 # targets the main server crate, so the existing pass/fail baseline (tests,
 # clippy) stays unambiguous. Build/test the other members explicitly with `-p <name>`.
@@ -22,7 +22,7 @@ expect_used = "deny"
 
 [package]
 name = "rustedvino"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -90,8 +90,9 @@ futures-util = "0.3"
 # model's own Jinja chat_template. The `json` feature adds the `tojson` filter
 # that HF templates use to embed tool schemas; default features bring the
 # `context!` macro + builtins. We render from an in-memory string, so no
-# `loader` feature is needed.
-minijinja = { version = "2", features = ["json", "preserve_order"] }
+# `loader` feature is needed. `loop_controls` enables `{% break %}`/`{% continue %}`
+# (the stock Bielik-11B-v3.1 template uses `break`).
+minijinja = { version = "2", features = ["json", "preserve_order", "loop_controls"] }
 # pycompat: HF chat templates call Python str methods (.split/.strip/.startswith
 # /.endswith/.replace) that minijinja core lacks. Wired via
 # set_unknown_method_callback — MANDATORY for the Qwen3 template to render.
@@ -159,15 +160,12 @@ sha2 = "0.10"
 symphonia = { version = "0.5", features = ["wav", "pcm", "mp3", "ogg", "vorbis", "flac", "isomp4", "aac"] }  # no "alac": its decoder sizes a buffer from the file before any packet (0.9.1 S4b)
 rubato = "0.16"
 
-# Kokoro-82M ONNX TTS (Phase 5.2b): pure-Rust ORT inference via kokoro-tts.
-# Apache-2.0; no espeak-ng system dep (English CMUdict phonemizer built in).
-kokoro-tts = "0.3.3"
-
-# Direct ORT session for the Polish VITS TTS backend (Coqui `pl/mai_female/vits`,
-# BSD-3-Clause weights — see the project's internal engineering log). Character-based model, no
-# phonemizer dependency (unlike Piper voices, which need espeak-ng — GPL-3.0, so
-# the Piper backend runs it as an external program, never linked). Version pinned to match the one `kokoro-tts`
-# already locks, so no duplicate ORT build in the dependency tree.
+# Direct ORT sessions for the ONNX TTS backends: Kokoro-82M, the Polish VITS voice (Coqui
+# `pl/mai_female/vits`, BSD-3-Clause weights — character-based, no phonemizer) and Piper voices.
+# Kokoro and Piper read phonemes from espeak-ng (GPL-3.0), which runs as an external program the
+# operator installs, never linked (src/pipelines/piper.rs, src/pipelines/kokoro.rs). The
+# `kokoro-tts` crate was removed in 0.9.2: it bundled espeak-ng-derived code (its dictionary and
+# phonemizer). Version pinned exactly (an `ort` release candidate).
 ort = "=2.0.0-rc.12"
 
 # NFD decomposition for Piper voices: Piper feeds each Unicode codepoint of the

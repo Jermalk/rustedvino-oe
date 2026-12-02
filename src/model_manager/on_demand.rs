@@ -58,6 +58,9 @@ pub(crate) struct OnDemandWaits {
     /// Tests only: the SSE keep-alive interval instead of the 15 s default.
     #[cfg(test)]
     keep_alive_override: std::sync::Mutex<Option<Duration>>,
+    /// Tests only: added to `Instant::now()` for the W3 replay window (no sleeps).
+    #[cfg(test)]
+    clock_skew: std::sync::Mutex<Duration>,
 }
 
 impl Default for OnDemandWaits {
@@ -70,6 +73,8 @@ impl Default for OnDemandWaits {
             budget_override: std::sync::Mutex::new(None),
             #[cfg(test)]
             keep_alive_override: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            clock_skew: std::sync::Mutex::new(Duration::ZERO),
         }
     }
 }
@@ -88,6 +93,46 @@ struct LoadEnds {
     /// waiter that finds the model `NotLoaded` with none under way and no end since it started
     /// knows nothing is loading it, and starts the load again.
     in_flight: u32,
+    /// W3: when the last failure was recorded (its age bounds the replay, [`FAILURE_REPLAY_WINDOW`]).
+    failed_at_time: Option<Instant>,
+    /// W3: a request was given the last failure (a waiter, or one replay).
+    failure_seen: bool,
+    /// W3: the last failure came from an on-demand background load nobody waited for, and is
+    /// not a transient refusal ([`failure_is_replayable`]): the next request within
+    /// [`FAILURE_REPLAY_WINDOW`] gets it once instead of "loading" (and a new start). Never set
+    /// for a load whose caller got the error itself (`rv load`, realtime).
+    replayable: bool,
+}
+
+/// W3 (fix round M3): how long after a failed on-demand background load the next request is
+/// still answered with that failure (once). Older failures are not replayed: the request starts
+/// a new load, as before W3.
+pub const FAILURE_REPLAY_WINDOW: Duration = Duration::from_secs(60);
+
+/// W3: whether a load's failure is worth replaying to the next request. A generic failure
+/// (`None`: not a [`ModelError`], e.g. an engine build error) is; a transient refusal (busy
+/// models, the eviction-grace window, live free system memory alone, a stalled device or load,
+/// an eviction or a stop under way)
+/// is not — the next request should simply try again.
+fn failure_is_replayable(error: Option<&ModelError>) -> bool {
+    match error {
+        Some(
+            ModelError::Loading
+            | ModelError::Evicting
+            | ModelError::ShuttingDown
+            | ModelError::BlockedByBusy(_)
+            | ModelError::TargetBusy(_)
+            | ModelError::EvictionIncomplete(_)
+            | ModelError::DeviceStalled { .. }
+            | ModelError::LoadTimeout { .. },
+        ) => false,
+        // r092-nf: the live-free-memory refusal is transient too (memory held elsewhere frees).
+        Some(ModelError::InsufficientMemory(msg)) => {
+            super::grace_retry_after_secs(msg).is_none() && !super::live_memory_refusal(msg)
+        }
+        // A generic failure (`None`) or any other model error.
+        _ => true,
+    }
 }
 
 /// One load call of a model counted in [`LoadEnds::in_flight`]; uncounted when dropped.
@@ -270,12 +315,168 @@ impl ModelManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let e = ends.entry(model_id.to_owned()).or_default();
             e.count += 1;
+            e.replayable = false;
             if let Some(error) = error {
                 e.failed_at = e.count;
                 e.error = error;
+                e.failed_at_time = Some(self.on_demand_now());
+                e.failure_seen = false;
             }
         }
         self.note_load_event();
+    }
+
+    /// The clock of the W3 replay window (`Instant::now()`, skewed by a test).
+    #[allow(clippy::unused_self)] // the test build reads the manager's skew
+    fn on_demand_now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            let skew = *self
+                .on_demand
+                .clock_skew
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Instant::now() + skew
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    /// Test seam: move the W3 replay clock forward.
+    #[cfg(test)]
+    pub(crate) fn advance_on_demand_clock_for_test(&self, by: Duration) {
+        *self
+            .on_demand
+            .clock_skew
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += by;
+    }
+
+    /// W3: `model_id`'s on-demand background load just failed with nobody waiting on it (called
+    /// by that load's task, so a load whose caller got the error itself never replays): the
+    /// failure becomes replayable once, if it is not transient.
+    pub(crate) fn mark_failure_unwatched(&self, model_id: &str) {
+        if let Some(e) = self
+            .on_demand
+            .ends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(model_id)
+        {
+            e.replayable = e.failed_at == e.count
+                && e.failed_at > 0
+                && !e.failure_seen
+                && failure_is_replayable(e.error.as_ref());
+        }
+    }
+
+    /// W3: whether `ends` holds a failure to replay now (see [`LoadEnds::replayable`]).
+    fn replay_due(&self, e: &LoadEnds) -> bool {
+        e.replayable
+            && !e.failure_seen
+            && e.in_flight == 0
+            && e.failed_at == e.count
+            && e.failed_at_time.is_some_and(|t| {
+                self.on_demand_now().saturating_duration_since(t) <= FAILURE_REPLAY_WINDOW
+            })
+    }
+
+    /// W3: the last load's failure (`None` inside: a generic failure, answered as the 500
+    /// "failed to load") when it is due for replay; marks it given. `None` otherwise.
+    #[allow(clippy::option_option)] // outer: replay due; inner: `OnDemandWait::LoadFailed`'s payload
+    fn take_unreported_failure(&self, model_id: &str) -> Option<Option<ModelError>> {
+        let mut ends = self
+            .on_demand
+            .ends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let e = ends.get_mut(model_id)?;
+        if !self.replay_due(e) {
+            return None;
+        }
+        e.failure_seen = true;
+        e.replayable = false;
+        Some(e.error.clone())
+    }
+
+    /// W3: a waiter delivered `model_id`'s last failure to its request.
+    fn mark_failure_reported(&self, model_id: &str) {
+        if let Some(e) = self
+            .on_demand
+            .ends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(model_id)
+        {
+            e.failure_seen = true;
+            e.replayable = false;
+        }
+    }
+
+    /// Whether W3 applies to a request for `model_id` now: an on-demand model, not loaded, no stop.
+    fn early_failure_applies(&self, model_id: &str) -> bool {
+        self.is_on_demand(model_id)
+            && !self.is_shutting_down()
+            && self.on_demand_state(model_id) == Some(ModelState::NotLoaded)
+    }
+
+    /// W3 (fix round M2): whether [`Self::on_demand_early_failure`] would answer a request for
+    /// `model_id` now — without taking the failure. A streaming route asks it before committing
+    /// to an SSE wait, so the answer stays an HTTP error (its status and `Retry-After` intact).
+    pub(crate) fn on_demand_early_failure_pending(&self, model_id: &str) -> bool {
+        if !self.early_failure_applies(model_id) {
+            return false;
+        }
+        let replay = self
+            .on_demand
+            .ends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(model_id)
+            .is_some_and(|e| self.replay_due(e));
+        replay || self.on_demand_upfront_refusal(model_id).is_some()
+    }
+
+    /// W3: the answer before any load is started for a request to on-demand `model_id`: the
+    /// up-front memory refusal ("can never fit", or — r092-nf O1 — "does not fit now" on live
+    /// free memory, answered with `Retry-After`), else the last load's failure nobody was told
+    /// about (within [`FAILURE_REPLAY_WINDOW`]; `Some(None)` for a generic failure). No load is
+    /// started for either, so nothing is replayed after it.
+    #[allow(clippy::option_option)] // outer: answer now; inner: `OnDemandWait::LoadFailed`'s payload
+    fn on_demand_early_failure(&self, model_id: &str) -> Option<Option<ModelError>> {
+        if !self.early_failure_applies(model_id) {
+            return None;
+        }
+        if let Some(e) = self.on_demand_upfront_refusal(model_id) {
+            let transient =
+                matches!(&e, ModelError::InsufficientMemory(m) if super::live_memory_refusal(m));
+            if transient {
+                tracing::info!(
+                    model = %model_id,
+                    error = %e,
+                    "on-demand load refused up front: not enough free system memory now"
+                );
+                // Re-review N2: transient — an earlier real load failure still due for its one
+                // replay keeps it (it is not this answer).
+            } else {
+                tracing::info!(
+                    model = %model_id,
+                    error = %e,
+                    "on-demand load refused up front: it can never fit"
+                );
+                self.mark_failure_reported(model_id);
+            }
+            return Some(Some(e));
+        }
+        let e = self.take_unreported_failure(model_id)?;
+        tracing::info!(
+            model = %model_id,
+            error = %e.as_ref().map_or_else(|| "a load failure with no error code".to_owned(), ToString::to_string),
+            "on-demand request answered with the last load's failure"
+        );
+        Some(e)
     }
 
     /// How `model_id`'s loads have ended so far.
@@ -308,7 +509,7 @@ impl ModelManager {
 
     /// `LoadTimeout` when `model_id`'s running load is past its `load_timeout_secs` — what the
     /// requests waiting for it were answered when it stalled.
-    fn overdue_load(&self, model_id: &str) -> Option<ModelError> {
+    pub(crate) fn overdue_load(&self, model_id: &str) -> Option<ModelError> {
         let timeout = self.load_timeout(model_id)?;
         let deadline = self.pending_load_deadline(model_id)?;
         (Instant::now() >= deadline).then(|| ModelError::LoadTimeout {
@@ -373,6 +574,10 @@ impl ModelManager {
         model_id: &str,
         place: WaitPlace,
     ) -> OnDemandWait {
+        // W3: a load that can never fit, or a failure no request has seen, is the answer now.
+        if let Some(e) = self.on_demand_early_failure(model_id) {
+            return OnDemandWait::LoadFailed(e);
+        }
         let budget = self.on_demand_wait_budget(model_id);
         if budget.is_zero() || !self.is_on_demand(model_id) || self.is_shutting_down() {
             return OnDemandWait::Refused(self.request_on_demand_load(model_id));
@@ -418,6 +623,7 @@ impl ModelManager {
             }
             let ends = self.load_ends(model_id);
             if ends.failed_at > baseline {
+                self.mark_failure_reported(model_id);
                 break (OnDemandWait::LoadFailed(ends.error), "load failed");
             }
             if let Some(e) = self.overdue_load(model_id) {
@@ -490,6 +696,14 @@ impl ModelManager {
             .keep_alive_override
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(every);
+    }
+
+    /// Tests: how many loads of `model_id` have ended, and whether the last failure is due for
+    /// a W3 replay.
+    #[cfg(test)]
+    pub(crate) fn load_ends_for_test(&self, model_id: &str) -> (u64, bool) {
+        let e = self.load_ends(model_id);
+        (e.count, self.replay_due(&e))
     }
 }
 
@@ -706,6 +920,267 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(mm.on_demand_waiters(), 0);
+    }
+
+    /// W3: with no wait (`on_demand_wait_secs` 0), a load that can never fit is answered with
+    /// its real refusal (503 `insufficient_memory`, the limit named) up front — no "loading",
+    /// no background load started.
+    #[tokio::test]
+    async fn w3_a_never_fit_on_demand_load_is_refused_up_front() {
+        let mut cfg = crate::model_manager::tests::make_config(&[("big", 20.0)], 10.0);
+        cfg.models.get_mut("big").unwrap().policy.load = config::LoadPolicy::OnDemand;
+        let mm = Arc::new(
+            ModelManager::new(cfg, Arc::new(MockEngineFactory::default()))
+                .await
+                .unwrap(),
+        );
+        mm.set_on_demand_wait_for_test(Duration::ZERO);
+        for _ in 0..2 {
+            let out = mm.wait_on_demand("big", WaitPlace::Take).await;
+            let OnDemandWait::LoadFailed(Some(ModelError::InsufficientMemory(msg))) = out else {
+                panic!("{out:?}");
+            };
+            assert!(msg.contains("can never fit, nothing was evicted"), "{msg}");
+            assert!(
+                msg.contains("limited by `total_vram_gb` = 10.0 GB"),
+                "{msg}"
+            );
+        }
+        assert_eq!(state(&mm, "big"), ModelState::NotLoaded);
+        assert_eq!(mm.load_ends("big").count, 0, "no load was started");
+    }
+
+    /// W3 must not turn "blocked for now" into "never": a model that fits once the resident
+    /// one (inside its eviction-grace window) ages out still gets "loading".
+    #[tokio::test]
+    async fn w3_a_grace_blocked_load_still_answers_loading() {
+        let mut cfg = crate::model_manager::tests::make_config(&[("a", 6.0), ("m", 6.0)], 10.0);
+        cfg.models.get_mut("m").unwrap().policy.load = config::LoadPolicy::OnDemand;
+        cfg.eviction_grace_secs = 3600.0;
+        let mm = Arc::new(
+            ModelManager::new(cfg, Arc::new(MockEngineFactory::default()))
+                .await
+                .unwrap(),
+        );
+        mm.load_model("a").await.unwrap();
+        mm.set_on_demand_wait_for_test(Duration::ZERO);
+        assert!(mm.on_demand_upfront_refusal("m").is_none());
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::Refused(OnDemandLoad::Loading)
+        );
+    }
+
+    /// W3: with no wait, the request after a failed background load gets that load's error
+    /// once (not "loading" again); the one after it starts a new load.
+    #[tokio::test]
+    async fn w3_a_retry_after_a_failed_load_gets_its_error_once() {
+        let mut cfg = crate::model_manager::tests::make_config(&[("m", 1.0)], 10.0);
+        cfg.models.get_mut("m").unwrap().policy.load = config::LoadPolicy::OnDemand;
+        let mm = Arc::new(
+            ModelManager::new(
+                cfg,
+                // GenAI's own free-memory refusal after admission (MR-2): a `ModelError`.
+                Arc::new(MockEngineFactory {
+                    fail_message_for: Some((
+                        "m".to_owned(),
+                        crate::model_manager::tests::GENAI_BUDGET_ERR.to_owned(),
+                    )),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        mm.set_on_demand_wait_for_test(Duration::ZERO);
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::Refused(OnDemandLoad::Loading)
+        );
+        until("the load ended", || {
+            let e = mm.load_ends("m");
+            e.count == 1 && e.in_flight == 0
+        })
+        .await;
+        let out = mm.wait_on_demand("m", WaitPlace::Take).await;
+        assert!(
+            matches!(out, OnDemandWait::LoadFailed(Some(_))),
+            "the retry gets the real error: {out:?}"
+        );
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::Refused(OnDemandLoad::Loading),
+            "told once; the next request starts the load again"
+        );
+    }
+
+    /// r092-nf re-review N2: a transient live-only early answer does not use up the one replay
+    /// of an earlier real load failure: once memory is free again, the next request still gets
+    /// that failure.
+    #[tokio::test]
+    async fn w3_a_live_only_early_answer_keeps_a_due_replay() {
+        use crate::model_manager::tests::{FakeLiveAvail, FakeMemTotal, fleet_inventory};
+        let _total = FakeMemTotal::set(64.0);
+        let _plenty = FakeLiveAvail::set(50.0);
+        let mut cfg = crate::model_manager::tests::make_config(&[("m", 2.0)], 40.0);
+        cfg.device = "GPU.1".to_owned();
+        cfg.default_kv_cache_gb = 1.0;
+        cfg.system_ram_reservation_gb = Some(1.0);
+        cfg.domain_budgets
+            .insert(crate::device_inventory::DOMAIN_SYSTEM.to_owned(), 40.0);
+        let e = cfg.models.get_mut("m").unwrap();
+        e.policy.device = Some("GPU.0".to_owned());
+        e.policy.load = config::LoadPolicy::OnDemand;
+        let mm = Arc::new(
+            ModelManager::new_with_inventory(
+                cfg,
+                Arc::new(MockEngineFactory {
+                    should_fail: true,
+                    ..Default::default()
+                }),
+                Arc::new(fleet_inventory()),
+            )
+            .await
+            .unwrap(),
+        );
+        mm.set_on_demand_wait_for_test(Duration::ZERO);
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::Refused(OnDemandLoad::Loading)
+        );
+        until("the failure is due for replay", || {
+            mm.load_ends_for_test("m").1
+        })
+        .await;
+        {
+            let _short = FakeLiveAvail::set(3.0);
+            let out = mm.wait_on_demand("m", WaitPlace::Take).await;
+            let OnDemandWait::LoadFailed(Some(ModelError::InsufficientMemory(msg))) = out else {
+                panic!("live-only early answer expected: {out:?}");
+            };
+            assert!(super::super::live_memory_refusal(&msg), "{msg}");
+            assert!(mm.load_ends_for_test("m").1, "the replay is still due");
+        }
+        let out = mm.wait_on_demand("m", WaitPlace::Take).await;
+        assert!(
+            matches!(out, OnDemandWait::LoadFailed(_)),
+            "memory free again: the earlier failure is replayed once: {out:?}"
+        );
+        assert!(!mm.load_ends_for_test("m").1);
+    }
+
+    /// A no-wait on-demand manager whose `m` load fails with `message` (a `ModelError` when it
+    /// is `GenAI`'s budget text, else a generic failure).
+    async fn failing_rig(message: &str) -> Arc<ModelManager> {
+        let mut cfg = crate::model_manager::tests::make_config(&[("m", 1.0)], 10.0);
+        cfg.models.get_mut("m").unwrap().policy.load = config::LoadPolicy::OnDemand;
+        let mm = Arc::new(
+            ModelManager::new(
+                cfg,
+                Arc::new(MockEngineFactory {
+                    fail_message_for: Some(("m".to_owned(), message.to_owned())),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        mm.set_on_demand_wait_for_test(Duration::ZERO);
+        mm
+    }
+
+    /// Start `m`'s background load and wait for it to fail.
+    async fn fail_one_background_load(mm: &Arc<ModelManager>) {
+        let before = mm.load_ends("m").count;
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::Refused(OnDemandLoad::Loading)
+        );
+        until("the load ended", || {
+            let e = mm.load_ends("m");
+            e.count == before + 1 && e.in_flight == 0
+        })
+        .await;
+    }
+
+    /// Fix round M3: a failure older than `FAILURE_REPLAY_WINDOW` is not replayed — the request
+    /// starts a new load (test clock, no sleep).
+    #[tokio::test]
+    async fn w3_a_failure_older_than_the_replay_window_is_not_replayed() {
+        let mm = failing_rig(crate::model_manager::tests::GENAI_BUDGET_ERR).await;
+        fail_one_background_load(&mm).await;
+        mm.advance_on_demand_clock_for_test(FAILURE_REPLAY_WINDOW + Duration::from_secs(1));
+        assert!(!mm.on_demand_early_failure_pending("m"));
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::Refused(OnDemandLoad::Loading),
+            "too old: a new load"
+        );
+    }
+
+    /// Fix round M4: a generic (non-`ModelError`) failure is replayed too, as `LoadFailed(None)`
+    /// (the route's 500 "failed to load"), once.
+    #[tokio::test]
+    async fn w3_a_generic_load_failure_is_replayed_once_as_load_failed_none() {
+        let mm = failing_rig("engine build exploded").await;
+        fail_one_background_load(&mm).await;
+        assert!(
+            mm.on_demand_early_failure_pending("m"),
+            "peek does not take"
+        );
+        assert!(mm.on_demand_early_failure_pending("m"));
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::LoadFailed(None)
+        );
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::Refused(OnDemandLoad::Loading)
+        );
+    }
+
+    /// Fix round M3: a load whose caller got the error itself (`rv load`) is never replayed to
+    /// the next request.
+    #[tokio::test]
+    async fn w3_an_admin_load_failure_is_not_replayed() {
+        let mm = failing_rig(crate::model_manager::tests::GENAI_BUDGET_ERR).await;
+        assert!(
+            mm.load_model("m").await.is_err(),
+            "the admin caller gets it"
+        );
+        assert!(!mm.on_demand_early_failure_pending("m"));
+        assert_eq!(
+            mm.wait_on_demand("m", WaitPlace::Take).await,
+            OnDemandWait::Refused(OnDemandLoad::Loading)
+        );
+    }
+
+    /// Fix round M3: transient refusals are never replayed; a real failure is.
+    #[test]
+    fn w3_transient_failures_are_not_replayable() {
+        let grace = "insufficient VRAM right now: … (their eviction grace window) and become \
+                     evictable in 9 s — retry then (nothing was evicted)";
+        for e in [
+            ModelError::BlockedByBusy(vec!["a".to_owned()]),
+            ModelError::DeviceStalled {
+                device: "GPU".to_owned(),
+                model: "a".to_owned(),
+                secs: 1,
+            },
+            ModelError::InsufficientMemory(grace.to_owned()),
+            // r092-nf: live free memory alone — transient, the next request simply retries.
+            ModelError::InsufficientMemory(format!(
+                "insufficient system memory: … free for the OS{}",
+                crate::model_manager::LIVE_SHORT_PHRASE
+            )),
+            ModelError::ShuttingDown,
+        ] {
+            assert!(!failure_is_replayable(Some(&e)), "{e:?}");
+        }
+        assert!(failure_is_replayable(None));
+        assert!(failure_is_replayable(Some(
+            &ModelError::InsufficientMemory("… can never fit".to_owned())
+        )));
     }
 
     /// Expiry: the wait ends with today's `Loading` answer; the load keeps running.

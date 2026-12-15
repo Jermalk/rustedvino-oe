@@ -3478,3 +3478,186 @@ async fn no_watchdog_token_means_no_exemption() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+// ------------------------------------------------------------------
+// POST /v1/responses (OpenAI Responses API adapter over the chat path)
+// ------------------------------------------------------------------
+
+async fn post_responses(app: axum::Router, body: &str) -> axum::response::Response {
+    app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Non-streaming: a `response` object whose message carries the mock greeting, with usage.
+#[tokio::test]
+async fn responses_nonstreaming_returns_a_response_object() {
+    let app = rustedvino::create_router(AppState::mock());
+    let r = post_responses(app, r#"{"model":"mock","input":"hi","instructions":"be brief"}"#).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let j = body_json(r.into_body()).await;
+    assert_eq!(j["object"], "response");
+    assert_eq!(j["status"], "completed");
+    assert_eq!(j["model"], "mock");
+    assert_eq!(j["store"], false);
+    assert_eq!(j["instructions"], "be brief");
+    assert!(j["id"].as_str().unwrap().starts_with("resp_"));
+    assert_eq!(j["output"][0]["type"], "message");
+    assert_eq!(j["output"][0]["role"], "assistant");
+    assert_eq!(j["output"][0]["content"][0]["type"], "output_text");
+    assert!(
+        j["output"][0]["content"][0]["text"].as_str().unwrap().contains("RustedVINO"),
+        "{j}"
+    );
+    assert_eq!(j["usage"]["output_tokens"], 14);
+    assert_eq!(j["usage"]["total_tokens"], 14);
+}
+
+#[tokio::test]
+async fn responses_ids_are_unique_across_requests() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..5 {
+        let app = rustedvino::create_router(AppState::mock());
+        let r = post_responses(app, r#"{"model":"mock","input":"hi"}"#).await;
+        let j = body_json(r.into_body()).await;
+        assert!(seen.insert(j["id"].as_str().unwrap().to_owned()), "duplicate response id");
+    }
+}
+
+/// Streaming: typed, numbered events from `response.created` to `response.completed`; no
+/// chat-style `[DONE]` sentinel; the streamed text equals the final response's text.
+#[tokio::test]
+async fn responses_streaming_emits_the_typed_event_sequence() {
+    let app = rustedvino::create_router(AppState::mock());
+    let r = post_responses(app, r#"{"model":"mock","input":"hi","stream":true}"#).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let ct = r.headers().get("content-type").unwrap().to_str().unwrap().to_owned();
+    assert!(ct.starts_with("text/event-stream"), "{ct}");
+    let text = body_string(r.into_body()).await;
+    assert!(!text.contains("[DONE]"), "Responses streams do not end with [DONE]\n{text}");
+
+    // (event name, data) pairs
+    let mut events = Vec::new();
+    for frame in text.split("\n\n").filter(|f| f.contains("event:")) {
+        let name = frame.lines().find_map(|l| l.strip_prefix("event: ")).unwrap().to_owned();
+        let data = frame.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(v["type"], name, "event name must equal data.type");
+        events.push((name, v));
+    }
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(&names[..2], ["response.created", "response.in_progress"], "{names:?}");
+    assert_eq!(*names.last().unwrap(), "response.completed", "{names:?}");
+    for (i, (_, v)) in events.iter().enumerate() {
+        assert_eq!(v["sequence_number"], i, "sequence_number must be 0,1,2…");
+    }
+    let streamed: String = events
+        .iter()
+        .filter(|(n, _)| n == "response.output_text.delta")
+        .map(|(_, v)| v["delta"].as_str().unwrap())
+        .collect();
+    assert!(streamed.contains("Hello") || streamed.contains("RustedVINO"), "{streamed}");
+    let fin = &events.last().unwrap().1["response"];
+    assert_eq!(fin["output"][0]["content"][0]["text"], streamed.as_str());
+    assert_eq!(fin["usage"]["output_tokens"], 14);
+    assert_eq!(fin["status"], "completed");
+}
+
+/// Function-call history (`function_call` + `function_call_output`) is accepted.
+#[tokio::test]
+async fn responses_accepts_a_tool_round_trip_in_input() {
+    let app = rustedvino::create_router(AppState::mock());
+    let body = r#"{"model":"mock","input":[
+        {"role":"user","content":"weather in Oslo?"},
+        {"type":"function_call","call_id":"call_1","name":"wx","arguments":"{\"city\":\"Oslo\"}"},
+        {"type":"function_call_output","call_id":"call_1","output":"rain"}],
+        "tools":[{"type":"function","name":"wx","description":"weather",
+                  "parameters":{"type":"object","properties":{"city":{"type":"string"}}}}],
+        "tool_choice":"auto"}"#;
+    let r = post_responses(app, body).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let j = body_json(r.into_body()).await;
+    assert_eq!(j["status"], "completed");
+    assert_eq!(j["tools"][0]["name"], "wx", "tools are echoed in the Responses (flat) shape");
+}
+
+#[tokio::test]
+async fn responses_refusals_are_400_envelopes_naming_the_param() {
+    let cases = [
+        (r#"{"model":"mock","input":"hi","previous_response_id":"resp_1"}"#, "previous_response_id", "unsupported_parameter"),
+        (r#"{"model":"mock","input":"hi","background":true}"#, "background", "unsupported_parameter"),
+        (r#"{"model":"mock","input":"hi","tools":[{"type":"web_search"}]}"#, "tools[0]", "unsupported_parameter"),
+        (r#"{"model":"mock","input":[{"type":"item_reference","id":"x"}]}"#, "input[0]", "unsupported_parameter"),
+        (r#"{"model":"mock"}"#, "input", "invalid_request"),
+        (r#"{"model":"mock","input":[]}"#, "input", "invalid_request"),
+    ];
+    for (body, param, code) in cases {
+        let app = rustedvino::create_router(AppState::mock());
+        let r = post_responses(app, body).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{body}");
+        let j = body_json(r.into_body()).await;
+        assert_eq!(j["error"]["type"], "invalid_request_error", "{body}");
+        assert_eq!(j["error"]["param"], param, "{body}");
+        assert_eq!(j["error"]["code"], code, "{body}");
+    }
+}
+
+/// A chat-path refusal passes through in the same envelope (here: an unknown message role).
+#[tokio::test]
+async fn responses_passes_chat_path_errors_through() {
+    let app = rustedvino::create_router(AppState::mock());
+    let r = post_responses(app, r#"{"model":"mock","input":[{"role":"wizard","content":"hi"}]}"#).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let j = body_json(r.into_body()).await;
+    assert_eq!(j["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn responses_malformed_json_is_the_standard_400() {
+    let app = rustedvino::create_router(AppState::mock());
+    let r = post_responses(app, "{not json").await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let j = body_json(r.into_body()).await;
+    assert_eq!(j["error"]["code"], "invalid_body");
+}
+
+/// The route sits behind the same bearer-auth layer as the chat route.
+#[tokio::test]
+async fn responses_requires_the_api_key_when_keys_are_configured() {
+    let keys = ["sk-secret".to_owned()];
+    let app = rustedvino::create_router_with_cors(AppState::mock(), &["*".to_owned()], &keys);
+    let r = post_responses(app, r#"{"model":"mock","input":"hi"}"#).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let app = rustedvino::create_router_with_cors(AppState::mock(), &["*".to_owned()], &keys);
+    let r = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer sk-secret")
+                .body(Body::from(r#"{"model":"mock","input":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn responses_wrong_method_is_405() {
+    let app = rustedvino::create_router(AppState::mock());
+    let r = app
+        .oneshot(Request::builder().uri("/v1/responses").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+}

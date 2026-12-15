@@ -21,6 +21,7 @@ keeps to the fields this server supports: the parameters listed under
 | `GET` | `/v1/models/{id}` | One model (OpenAI retrieve-model), the same entry as in the list; 404 `model_not_found` for a model the list does not show (an unknown id, or *(since 0.9.1)* a registered model that is not listed, whose message says it is registered but not loaded) |
 | `POST` | `/v1/chat/completions` | Chat completions — streaming (`stream:true`) + non-streaming; VLM image input **or** text-only |
 | `POST` | `/v1/completions` | Legacy raw-prompt completions |
+| `POST` | `/v1/responses` | OpenAI Responses API, stateless *(unreleased)*; see [`POST /v1/responses`](#post-v1responses-unreleased) |
 | `POST` | `/v1/embeddings` | Text embeddings |
 | `POST` | `/v1/audio/transcriptions` | Speech-to-text (Whisper) |
 | `POST` | `/v1/audio/translations` | Speech in any language → English text (Whisper) |
@@ -275,6 +276,71 @@ range, or a chat message whose `role` is not `system`, `developer`, `user`, `ass
 the server does not have, as OpenAI answers it). Routes added by an extension answer as the extension defines them.
 
 More codes the inference routes return: `model_not_found` (404: the id is not registered, or on `/v1/models/{id}` a registered model that the list does not show; *(since 0.9.1)* the message of an unknown id says it was not found among the registered models, and on `/v1/models/{id}` a registered model's says it is registered but not loaded), `model_unavailable` (503: the model is not loaded — *(since 0.9.1)* the message says it is registered but not loaded and that an administrator can load it or set it to load on demand — or is loading or being evicted — then with `Retry-After` — or *(since 0.9.1)* a CPU/NPU model that stopped making progress), `engine_unavailable` (503: the model's engine thread has exited), `unsupported_parameter` (400: an OpenAI parameter this server refuses rather than ignores, see [Not supported, or different from OpenAI](#not-supported-or-different-from-openai)), `incompatible_parameters` (400: `response_format` together with a forcing `tool_choice`, `"required"` or a named function), `unsupported_content` (400: image input to a text-only model), `invalid_tool_choice` (400), `invalid_max_tokens` (400: `max_tokens` below 1), `empty_messages` (400: chat with no messages), `empty_prompt`, `too_many_prompts` (400: a `/v1/completions` prompt array longer than `max_prompt_array`), `too_many_documents` *(since 0.9.1)* (400: more than 1000 `/v1/rerank` documents), `invalid_language` *(since 0.9.1)* (400: an audio `language` Whisper has no code for, or *(since 0.9.2)* one the chosen STT model does not accept, see its `languages` in `GET /v1/admin/models`) and `multi_prompt_stream` (400: a prompt array with `stream: true`) on `/v1/completions`, `invalid_encoding_format` (400, embeddings), `invalid_response_format` (400: a `response_format` the route does not offer), `invalid_speed` (400, speech), and on the image routes `invalid_size`, `invalid_steps`, `invalid_n`, `invalid_guidance_scale`, `invalid_strength`, `multi_image_unsupported` and `n_exceeds_pixel_budget` (all 400).
+
+### `POST /v1/responses` *(unreleased)*
+
+The Responses API is a different request and response *shape* over the same generation as
+`/v1/chat/completions`, so the route is an adapter: the request is rewritten into a chat request, the chat handler
+runs it unchanged, and the answer is rewritten back. Model lookup, on-demand waits, admission, sampling defaults,
+reasoning parsers, tool-call dialects, structured output, metrics, auth and every error envelope are the chat route's.
+
+**Request.** `model`, `input`, `instructions`, `stream`, `max_output_tokens`, `temperature`, `top_p`, `tools`,
+`tool_choice`, `reasoning.effort`, `text.format`.
+
+| Responses field | Becomes (chat) |
+|---|---|
+| `input` as a string | one `user` message |
+| `input` items `message` (`user`, `assistant`, `system`, `developer`) | a message; `input_text` / `output_text` parts are joined into a string, `input_image` (`image_url` string or data URL) keeps the multimodal array |
+| `function_call` items | `tool_calls` on the assistant turn (consecutive calls, and calls after that turn's text, share one assistant message) |
+| `function_call_output` | a `tool` message (`output` as a string, or a list of text parts) |
+| `reasoning` items | dropped (chat templates have no slot for earlier reasoning) |
+| `instructions` | a leading `system` message |
+| flat `tools` (`{"type":"function","name":…,"parameters":…}`) | nested chat `tools` |
+| `tool_choice` `"auto"` / `"none"` / `"required"` / `{"type":"function","name":…}` | the same, named function nested |
+| `text.format` `json_object` / `json_schema` | `response_format` |
+| `reasoning.effort` | `reasoning_effort` (same words and budgets, see [Thinking control](#thinking-control-reasoning_effort-thinking_budget_tokens-since-091)) |
+| `max_output_tokens` | `max_completion_tokens` |
+| `top_k`, `repetition_penalty`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `chat_template_kwargs`, `enable_thinking`, `thinking_budget_tokens`, `thinking_token_budget` | passed through as on the chat route |
+
+Other fields (`store`, `metadata`, `user`, `parallel_tool_calls`, `truncation`, `include`, …) are accepted and
+ignored, as on the chat route. `metadata` and `user` are echoed.
+
+**Stateless, by design.** The server stores nothing, so these are refused with a `400` rather than dropped:
+`previous_response_id` and `conversation` (`unsupported_parameter`: resend the history in `input`), `background: true`,
+`item_reference` items, hosted tools (`web_search`, `file_search`, `code_interpreter`, `computer_use`, MCP, …: only
+`function` tools exist), a `tool_choice` other than the forms above, `input_file` / `input_audio` parts, an
+`input_image` by `file_id`. Every response says `"store": false`; `GET` and `DELETE /v1/responses/{id}` do not exist.
+An error names the field in `error.param` (`input[2].call_id`, `tools[0]`, `text.format.type`).
+
+**Non-streaming response.** A `response` object (`object: "response"`, `status`, `output`, `usage`, plus the echoed
+request fields). `output` holds, in order: a `reasoning` item (`content[0].type: "reasoning_text"`) when the model
+reasoned, a `message` item with one `output_text` part, then one `function_call` item per tool call
+(`call_id` is the chat route's `call_…` id, `arguments` a JSON string). A completion with no text and no calls still
+carries one empty `message`. `finish_reason: "length"` gives `status: "incomplete"` with
+`incomplete_details.reason: "max_output_tokens"`. `usage` is `input_tokens`, `output_tokens`, `total_tokens`,
+`output_tokens_details.reasoning_tokens`, and `input_tokens_details.cached_tokens: 0` (no per-request cache count).
+
+**Streaming** (`stream: true`). `text/event-stream` frames `event: <type>` + `data: {"type": <type>, …,
+"sequence_number": n}`, numbered from 0, and no `[DONE]` sentinel (the terminal event ends the stream):
+
+`response.created`, `response.in_progress`, then per item `response.output_item.added` → its deltas →
+`response.output_item.done`, where a message has `response.content_part.added`, `response.output_text.delta`,
+`response.output_text.done`, `response.content_part.done`; a reasoning item has `response.reasoning_text.delta` /
+`.done`; a function call has `response.function_call_arguments.delta` / `.done`. The stream ends with one of
+`response.completed`, `response.incomplete` or `response.failed`, each carrying the full `response`.
+
+- Items open in the order the model produces them and close in `output_index` order. A request with `tools` is
+  buffered by the chat path before it streams (see [Streaming frames](#streaming-frames-and-token-counts-stream-true)),
+  so its events arrive in one burst.
+- `: keep-alive` comment frames pass through, including while an on-demand model loads (the `200` and
+  `response.created` come first).
+- A failure after the stream began is an `error` event with the precise code (`pool_exhausted`, …) followed by
+  `response.failed`, whose `response.error.code` is one of the OpenAI SDK's fixed set (`server_error`,
+  `rate_limit_exceeded`, `invalid_prompt`), because the SDK models reject any other value. Items that were open are
+  closed and kept in `output`.
+- Failures before any output (unknown model, a refused parameter, admission) are the plain HTTP error, as on chat.
+
+The output was checked against the official `openai` Python SDK's `Response` and `ResponseStreamEvent` models.
 
 ### Streaming frames and token counts (`stream: true`)
 

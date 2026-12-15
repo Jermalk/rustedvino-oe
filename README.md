@@ -65,6 +65,7 @@ included.
 | `GET /metrics` — Prometheus endpoint (same port); full metric reference in [`METRICS.md`](METRICS.md) | ✅ |
 | `POST /v1/chat/completions` (SSE streaming + non-streaming) | ✅ |
 | `POST /v1/completions` — legacy raw-prompt completions | ✅ |
+| `POST /v1/responses` — OpenAI Responses API (stateless adapter over the chat path: text, images, function tools, structured output, reasoning, streaming events) *(unreleased)* | ✅ |
 | `POST /v1/embeddings` — text embeddings (bge, e5, …); per-input length checked against the model's own limit, up to 256 inputs and 32k padded tokens per request (limits in [`INTERFACE.md`](INTERFACE.md)) | ✅ |
 | `POST /v1/rerank` — cross-encoder document reranking | ✅ |
 | `POST /v1/systemone` — Ollama-compatible typed decisions (choice / yes-no / score) with probabilities from one prefill per question, no text generation; wire format pinned to Ollama v0.35 by fixtures generated from Ollama's own code. Needs a `kind: "decision"` model (Bespoke-Nimble-9B converted to OpenVINO; [`CONFIG.md`](CONFIG.md#decision-models-v1systemone)) | ✅ |
@@ -895,7 +896,7 @@ Connections), add an OpenAI API connection:
   copy of it and the address points back at the container: use `http://host.containers.internal:11437/v1`
   (`host.docker.internal` works there too).
 - **Key:** `<inference-key>`.
-- **API Type:** keep **Chat Completions**. RustedVINO has no `/v1/responses` endpoint yet (404).
+- **API Type:** **Chat Completions** is the safe choice. *(Unreleased)* `/v1/responses` exists too, but it is stateless (no `previous_response_id`, no stored conversations, no hosted tools), so a UI that relies on those will get a `400`.
 
 The model picker lists what `GET /v1/models` returns: the loaded models and the on-demand ones. An
 on-demand model's first message starts its load and comes back as an error while it loads; send it

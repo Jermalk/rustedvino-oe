@@ -90,6 +90,7 @@ use handlers::error::openai_error;
 use handlers::media::{image_edits, image_generations, speech, transcriptions, translations};
 use handlers::realtime::realtime_handler;
 use handlers::reranking::rerank;
+use handlers::responses::responses;
 use handlers::systemone::systemone;
 use handlers::tokenize::{detokenize, tokenize};
 use serde::Deserialize;
@@ -207,6 +208,8 @@ pub fn create_router_with_extension(
         .route("/v1/models/{id}", get(model_retrieve))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        // OpenAI Responses API: a stateless adapter over the chat path (handlers/responses.rs).
+        .route("/v1/responses", post(responses))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
         // Ollama-compatible typed decisions (System One, Ollama v0.35.0 wire format).

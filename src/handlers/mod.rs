@@ -43,5 +43,7 @@ pub mod realtime;
 
 /// Reranking handler (`POST /v1/rerank`).
 pub mod reranking;
+/// `OpenAI` Responses API adapter (`POST /v1/responses`) over the chat path.
+pub mod responses;
 /// System One decisions (`POST /v1/systemone`, Ollama-compatible).
 pub mod systemone;

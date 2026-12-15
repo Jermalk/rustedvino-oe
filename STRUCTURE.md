@@ -34,6 +34,7 @@ src/
     admin.rs                 — /health, /health_generate, /v1/models, /v1/admin/* (load/check/evict/add/register/reload/keys-reload/audit/completeness/logs-tail/watchdog/voice-pin/realtime-sessions)
     chat.rs                  — /v1/chat/completions (streaming + non-streaming; VLM image input or text-only)
     completions.rs           — /v1/completions (legacy raw-prompt)
+    responses.rs             — /v1/responses (OpenAI Responses API adapter over the chat path)
     embeddings.rs            — /v1/embeddings
     reranking.rs             — /v1/rerank (cross-encoder document reranking)
     media.rs                 — /v1/audio/transcriptions, /v1/audio/translations, /v1/audio/speech, /v1/images/*

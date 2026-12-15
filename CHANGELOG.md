@@ -6,6 +6,15 @@ All notable changes to RustedVINO are recorded here. The format follows
 semver claim). Full release notes, with measurements and download instructions, are on each
 [GitHub release](https://github.com/Jermalk/rustedvino-oe/releases).
 
+## [Unreleased]
+
+### Added
+- **`POST /v1/responses`**, the OpenAI Responses API, as a stateless adapter over the chat path: text and image input,
+  `instructions`, `function` tools and `function_call` / `function_call_output` history, `text.format` structured
+  output, `reasoning.effort`, `max_output_tokens`, and the typed event stream (`response.output_text.delta` and the
+  rest). `previous_response_id`, `conversation`, `background`, `item_reference` and hosted tools are refused with a
+  `400` naming the field. See INTERFACE.md.
+
 ## [0.9.2] — 2026-12-03
 
 ### Upgrade notes from 0.9.1

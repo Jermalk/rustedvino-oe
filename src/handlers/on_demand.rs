@@ -413,6 +413,14 @@ mod tests {
                 ),
             ),
             (
+                "/v1/responses",
+                TEXT,
+                json(
+                    "/v1/responses",
+                    serde_json::json!({"model": TEXT, "input": ok}),
+                ),
+            ),
+            (
                 "/v1/chat/completions (stream)",
                 TEXT,
                 json(
@@ -787,6 +795,102 @@ mod tests {
             }
             assert_eq!(mm.on_demand_waiters(), 0, "{name}");
         }
+    }
+
+    /// A streaming `/v1/responses` request on a model that is still loading: `200` and
+    /// `response.created` at once, keep-alive comments while the load runs, then the typed
+    /// events up to `response.completed` (and no chat-style `[DONE]`).
+    #[tokio::test]
+    async fn responses_stream_keeps_alive_through_the_wait_then_completes() {
+        let ok = crate::stall_watch::mock::OK;
+        let req = || {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"model": TEXT, "input": ok, "stream": true}).to_string(),
+                ))
+                .unwrap()
+        };
+        let gate = Arc::new(LoadGate::default());
+        let (app, mm) = app(LONG, Some(Arc::clone(&gate)), false, false).await;
+        let resp = app.clone().oneshot(req()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "headers before Ready");
+        let mut body = resp.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(3), body.frame())
+            .await
+            .unwrap_or_else(|_| panic!("first frame within 3s"))
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&first).starts_with("event: response.created"),
+            "created is sent before the wait ends"
+        );
+        // `in_progress`, then a keep-alive while the load is held (the wait only starts once the
+        // body is polled, so read before checking the waiter count).
+        let mut saw_keep_alive = false;
+        for _ in 0..4 {
+            let f = tokio::time::timeout(Duration::from_secs(3), body.frame())
+                .await
+                .unwrap_or_else(|_| panic!("a frame within 3s while waiting"))
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            // an SSE comment frame (what the wait emits), not a Responses event
+            if f.starts_with(b":") {
+                saw_keep_alive = true;
+                break;
+            }
+        }
+        assert!(saw_keep_alive, "a keep-alive comment while waiting");
+        assert_eq!(mm.on_demand_waiters(), 1);
+        gate.release();
+        let tail = body.collect().await.unwrap().to_bytes();
+        let tail = String::from_utf8_lossy(&tail);
+        assert!(tail.contains("response.output_text.delta"), "{tail}");
+        assert!(tail.contains("tok0"), "{tail}");
+        assert!(tail.trim_end().ends_with('}'), "no [DONE] sentinel: {tail}");
+        assert!(tail.contains("event: response.completed"), "{tail}");
+        assert!(!tail.contains("event: error"), "{tail}");
+        assert_eq!(mm.on_demand_waiters(), 0);
+    }
+
+    /// The same wait ending in a failed load: an `error` event and `response.failed`, with
+    /// no raw load text.
+    #[tokio::test]
+    async fn responses_stream_a_failed_load_is_response_failed() {
+        let ok = crate::stall_watch::mock::OK;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"model": TEXT, "input": ok, "stream": true}).to_string(),
+            ))
+            .unwrap();
+        let gate = Arc::new(LoadGate::default());
+        let (app, mm) = app(LONG, Some(Arc::clone(&gate)), true, false).await;
+        let call = tokio::spawn({
+            let app = app.clone();
+            async move { send(&app, req).await }
+        });
+        until("waiting", || mm.on_demand_waiters() == 1).await;
+        gate.release();
+        let (status, _, body) = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("event: error"), "{body}");
+        assert!(body.contains("failed to load"), "{body}");
+        assert!(!body.contains("should_fail"), "raw text leaked: {body}");
+        assert!(body.contains("event: response.failed"), "{body}");
+        assert!(!body.contains("event: response.completed"), "{body}");
+        assert_eq!(mm.on_demand_waiters(), 0);
     }
 
     /// Streaming chat and completions: keep-alive comments while the load runs, then the

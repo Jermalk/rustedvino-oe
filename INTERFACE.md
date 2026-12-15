@@ -308,7 +308,7 @@ reasoning parsers, tool-call dialects, structured output, metrics, auth and ever
 
 Accepted and ignored, because the answer is the same either way: `store` (a response is never stored: it always says
 `"store": false`), `metadata` and `user` (echoed), `reasoning.summary`, `include` entries other than logprobs,
-`service_tier`, `prompt_cache_key`, `safety_identifier`, `stream_options`. Accepted with a different meaning, and
+`service_tier`, `prompt_cache_key`, `prompt_cache_retention`, `safety_identifier`, `stream_options`, `text.verbosity`, `top_logprobs: 0`, and any other unknown field. Accepted with a different meaning, and
 reported as what the server did: `truncation: "auto"` behaves as `"disabled"` (a request over the context limit is an
 error, nothing is trimmed, and the response says `"truncation": "disabled"`), and `parallel_tool_calls: false` is not
 enforced (the model may emit several calls; the response says `"parallel_tool_calls": true`).

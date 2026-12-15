@@ -978,6 +978,9 @@ pub struct StreamTranslator {
     items: Vec<Option<Value>>,
     /// At most one text item (reasoning or message) plus any number of calls, in open order.
     open: Vec<Open>,
+    /// Chat `tool_calls[].index` values whose item is already closed: a later fragment for one
+    /// of them (text arrived in between) is dropped, never opened as a new, nameless call.
+    closed_calls: Vec<u64>,
     finish_reason: Option<String>,
     usage: Option<Value>,
     /// A mid-stream error frame: `(code, message, envelope type)`.
@@ -993,6 +996,7 @@ impl StreamTranslator {
             seq: 0,
             items: Vec::new(),
             open: Vec::new(),
+            closed_calls: Vec::new(),
             finish_reason: None,
             usage: None,
             error: None,
@@ -1076,11 +1080,12 @@ impl StreamTranslator {
             Open::Call {
                 id,
                 index,
+                chat_index,
                 call_id,
                 name,
                 arguments,
-                ..
             } => {
+                self.closed_calls.push(chat_index);
                 self.emit(
                     out,
                     json!({"type": "response.function_call_arguments.done", "item_id": id,
@@ -1183,6 +1188,15 @@ impl StreamTranslator {
         let chat_index = call["index"].as_u64().unwrap_or(0);
         let name = call["function"]["name"].as_str().unwrap_or_default();
         let args = call["function"]["arguments"].as_str().unwrap_or_default();
+        if self.closed_calls.contains(&chat_index) {
+            // Its item is already done (text arrived between its fragments): the chat path
+            // never streams calls this way, and a nameless second item would be worse.
+            tracing::debug!(
+                chat_index,
+                "responses: late fragment of a closed tool call dropped"
+            );
+            return;
+        }
         let known = self
             .open
             .iter()
@@ -2402,5 +2416,34 @@ mod tests {
         assert_eq!(v["error"]["param"], "input[4].role");
         assert_eq!(v["error"]["code"], "invalid_role");
         assert_eq!(v["error"]["message"], "m");
+    }
+
+    #[test]
+    fn a_late_fragment_of_a_closed_call_does_not_open_a_nameless_item() {
+        let call = |i: u64, id: &str, name: &str, args: &str| {
+            chunk(
+                json!({"tool_calls": [{"index": i, "id": id,
+                    "function": {"name": name, "arguments": args}}]}),
+                Value::Null,
+            )
+        };
+        let evs = translate(&[
+            &call(0, "c0", "a", "{\"x\""),
+            &chunk(json!({"content": "thinking aloud"}), Value::Null),
+            &call(0, "", "", ":1}"),
+            "[DONE]",
+        ]);
+        let out = evs.last().unwrap()["response"]["output"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let kinds: Vec<_> = out.iter().map(|i| i["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            ["function_call", "message"],
+            "no second, nameless call"
+        );
+        assert_eq!(out[0]["name"], "a");
+        assert!(out.iter().all(|i| i["call_id"] != ""), "{out:?}");
     }
 }

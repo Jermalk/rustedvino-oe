@@ -3500,7 +3500,11 @@ async fn post_responses(app: axum::Router, body: &str) -> axum::response::Respon
 #[tokio::test]
 async fn responses_nonstreaming_returns_a_response_object() {
     let app = rustedvino::create_router(AppState::mock());
-    let r = post_responses(app, r#"{"model":"mock","input":"hi","instructions":"be brief"}"#).await;
+    let r = post_responses(
+        app,
+        r#"{"model":"mock","input":"hi","instructions":"be brief"}"#,
+    )
+    .await;
     assert_eq!(r.status(), StatusCode::OK);
     let j = body_json(r.into_body()).await;
     assert_eq!(j["object"], "response");
@@ -3513,7 +3517,10 @@ async fn responses_nonstreaming_returns_a_response_object() {
     assert_eq!(j["output"][0]["role"], "assistant");
     assert_eq!(j["output"][0]["content"][0]["type"], "output_text");
     assert!(
-        j["output"][0]["content"][0]["text"].as_str().unwrap().contains("RustedVINO"),
+        j["output"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("RustedVINO"),
         "{j}"
     );
     assert_eq!(j["usage"]["output_tokens"], 14);
@@ -3527,7 +3534,10 @@ async fn responses_ids_are_unique_across_requests() {
         let app = rustedvino::create_router(AppState::mock());
         let r = post_responses(app, r#"{"model":"mock","input":"hi"}"#).await;
         let j = body_json(r.into_body()).await;
-        assert!(seen.insert(j["id"].as_str().unwrap().to_owned()), "duplicate response id");
+        assert!(
+            seen.insert(j["id"].as_str().unwrap().to_owned()),
+            "duplicate response id"
+        );
     }
 }
 
@@ -3538,22 +3548,42 @@ async fn responses_streaming_emits_the_typed_event_sequence() {
     let app = rustedvino::create_router(AppState::mock());
     let r = post_responses(app, r#"{"model":"mock","input":"hi","stream":true}"#).await;
     assert_eq!(r.status(), StatusCode::OK);
-    let ct = r.headers().get("content-type").unwrap().to_str().unwrap().to_owned();
+    let ct = r
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
     assert!(ct.starts_with("text/event-stream"), "{ct}");
     let text = body_string(r.into_body()).await;
-    assert!(!text.contains("[DONE]"), "Responses streams do not end with [DONE]\n{text}");
+    assert!(
+        !text.contains("[DONE]"),
+        "Responses streams do not end with [DONE]\n{text}"
+    );
 
     // (event name, data) pairs
     let mut events = Vec::new();
     for frame in text.split("\n\n").filter(|f| f.contains("event:")) {
-        let name = frame.lines().find_map(|l| l.strip_prefix("event: ")).unwrap().to_owned();
-        let data = frame.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        let name = frame
+            .lines()
+            .find_map(|l| l.strip_prefix("event: "))
+            .unwrap()
+            .to_owned();
+        let data = frame
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap();
         let v: serde_json::Value = serde_json::from_str(data).unwrap();
         assert_eq!(v["type"], name, "event name must equal data.type");
         events.push((name, v));
     }
     let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(&names[..2], ["response.created", "response.in_progress"], "{names:?}");
+    assert_eq!(
+        &names[..2],
+        ["response.created", "response.in_progress"],
+        "{names:?}"
+    );
     assert_eq!(*names.last().unwrap(), "response.completed", "{names:?}");
     for (i, (_, v)) in events.iter().enumerate() {
         assert_eq!(v["sequence_number"], i, "sequence_number must be 0,1,2…");
@@ -3563,7 +3593,10 @@ async fn responses_streaming_emits_the_typed_event_sequence() {
         .filter(|(n, _)| n == "response.output_text.delta")
         .map(|(_, v)| v["delta"].as_str().unwrap())
         .collect();
-    assert!(streamed.contains("Hello") || streamed.contains("RustedVINO"), "{streamed}");
+    assert!(
+        streamed.contains("Hello") || streamed.contains("RustedVINO"),
+        "{streamed}"
+    );
     let fin = &events.last().unwrap().1["response"];
     assert_eq!(fin["output"][0]["content"][0]["text"], streamed.as_str());
     assert_eq!(fin["usage"]["output_tokens"], 14);
@@ -3585,16 +3618,35 @@ async fn responses_accepts_a_tool_round_trip_in_input() {
     assert_eq!(r.status(), StatusCode::OK);
     let j = body_json(r.into_body()).await;
     assert_eq!(j["status"], "completed");
-    assert_eq!(j["tools"][0]["name"], "wx", "tools are echoed in the Responses (flat) shape");
+    assert_eq!(
+        j["tools"][0]["name"], "wx",
+        "tools are echoed in the Responses (flat) shape"
+    );
 }
 
 #[tokio::test]
 async fn responses_refusals_are_400_envelopes_naming_the_param() {
     let cases = [
-        (r#"{"model":"mock","input":"hi","previous_response_id":"resp_1"}"#, "previous_response_id", "unsupported_parameter"),
-        (r#"{"model":"mock","input":"hi","background":true}"#, "background", "unsupported_parameter"),
-        (r#"{"model":"mock","input":"hi","tools":[{"type":"web_search"}]}"#, "tools[0]", "unsupported_parameter"),
-        (r#"{"model":"mock","input":[{"type":"item_reference","id":"x"}]}"#, "input[0]", "unsupported_parameter"),
+        (
+            r#"{"model":"mock","input":"hi","previous_response_id":"resp_1"}"#,
+            "previous_response_id",
+            "unsupported_parameter",
+        ),
+        (
+            r#"{"model":"mock","input":"hi","background":true}"#,
+            "background",
+            "unsupported_parameter",
+        ),
+        (
+            r#"{"model":"mock","input":"hi","tools":[{"type":"web_search"}]}"#,
+            "tools[0]",
+            "unsupported_parameter",
+        ),
+        (
+            r#"{"model":"mock","input":[{"type":"item_reference","id":"x"}]}"#,
+            "input[0]",
+            "unsupported_parameter",
+        ),
         (r#"{"model":"mock"}"#, "input", "invalid_request"),
         (r#"{"model":"mock","input":[]}"#, "input", "invalid_request"),
     ];
@@ -3613,10 +3665,75 @@ async fn responses_refusals_are_400_envelopes_naming_the_param() {
 #[tokio::test]
 async fn responses_passes_chat_path_errors_through() {
     let app = rustedvino::create_router(AppState::mock());
-    let r = post_responses(app, r#"{"model":"mock","input":[{"role":"wizard","content":"hi"}]}"#).await;
+    let r = post_responses(
+        app,
+        r#"{"model":"mock","input":[{"role":"wizard","content":"hi"}]}"#,
+    )
+    .await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     let j = body_json(r.into_body()).await;
     assert_eq!(j["error"]["type"], "invalid_request_error");
+    // `param` names the client's own field, not the chat route's `messages[n]`
+    assert_eq!(j["error"]["param"], "input[0].role", "{j}");
+}
+
+/// The chat route's error `param` is renamed with the request's own field names, past the
+/// `instructions` message and a folded function call.
+#[tokio::test]
+async fn responses_error_param_names_the_clients_field() {
+    let app = rustedvino::create_router(AppState::mock());
+    let body = r#"{"model":"mock","instructions":"sys","input":[
+        {"role":"user","content":"a"},{"role":"wizard","content":"b"}]}"#;
+    let r = post_responses(app, body).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let j = body_json(r.into_body()).await;
+    assert_eq!(j["error"]["param"], "input[1].role", "{j}");
+}
+
+/// `instructions` + a `developer` item (Codex does this) is one system message, so it works
+/// on every model template.
+#[tokio::test]
+async fn responses_accepts_instructions_together_with_a_developer_item() {
+    let app = rustedvino::create_router(AppState::mock());
+    let body = r#"{"model":"mock","instructions":"You are Codex.","input":[
+        {"type":"message","role":"developer","content":"Be terse."},
+        {"role":"user","content":"hi"}]}"#;
+    let r = post_responses(app, body).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r.into_body()).await["status"], "completed");
+}
+
+/// Fields the server cannot honour are a 400, never a silent 200.
+#[tokio::test]
+async fn responses_refuses_stored_prompts_and_logprobs() {
+    for body in [
+        r#"{"model":"mock","input":"hi","prompt":{"id":"pmpt_1"}}"#,
+        r#"{"model":"mock","input":"hi","top_logprobs":2}"#,
+        r#"{"model":"mock","input":"hi","include":["message.output_text.logprobs"]}"#,
+        r#"{"model":"mock","input":"hi","max_tool_calls":2}"#,
+        r#"{"model":"mock","input":"hi","max_output_tokens":0}"#,
+        r#"{"model":"mock","input":"hi","seed":"abc"}"#,
+    ] {
+        let app = rustedvino::create_router(AppState::mock());
+        let r = post_responses(app, body).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
+/// What the client sent is echoed back exactly (`metadata`, sampling, tools in the flat shape).
+#[tokio::test]
+async fn responses_echoes_the_request_fields() {
+    let app = rustedvino::create_router(AppState::mock());
+    let body = r#"{"model":"mock","input":"hi","temperature":0.7,"top_p":0.9,
+        "metadata":{"trace":"abc"},
+        "tools":[{"type":"function","function":{"name":"wx","parameters":{"type":"object"}}}],
+        "tool_choice":{"type":"function","function":{"name":"wx"}}}"#;
+    let j = body_json(post_responses(app, body).await.into_body()).await;
+    assert_eq!(j["temperature"], 0.7);
+    assert_eq!(j["top_p"], 0.9);
+    assert_eq!(j["metadata"]["trace"], "abc");
+    assert_eq!(j["tools"][0]["name"], "wx");
+    assert_eq!(j["tool_choice"]["name"], "wx");
 }
 
 #[tokio::test]
@@ -3656,7 +3773,12 @@ async fn responses_requires_the_api_key_when_keys_are_configured() {
 async fn responses_wrong_method_is_405() {
     let app = rustedvino::create_router(AppState::mock());
     let r = app
-        .oneshot(Request::builder().uri("/v1/responses").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/v1/responses")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);

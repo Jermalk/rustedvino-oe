@@ -302,15 +302,26 @@ reasoning parsers, tool-call dialects, structured output, metrics, auth and ever
 | `max_output_tokens` | `max_completion_tokens` |
 | `top_k`, `repetition_penalty`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `chat_template_kwargs`, `enable_thinking`, `thinking_budget_tokens`, `thinking_token_budget` | passed through as on the chat route |
 
-Other fields (`store`, `metadata`, `user`, `parallel_tool_calls`, `truncation`, `include`, …) are accepted and
-ignored, as on the chat route. `metadata` and `user` are echoed.
+`instructions` and any leading `system` / `developer` input items are joined (blank line between) into **one** leading
+`system` message, because strict templates (Bielik, Qwen3.5/3.6) refuse a second or non-leading one; a single leading
+`developer` item is passed as the client wrote it.
+
+Accepted and ignored, because the answer is the same either way: `store` (a response is never stored: it always says
+`"store": false`), `metadata` and `user` (echoed), `reasoning.summary`, `include` entries other than logprobs,
+`service_tier`, `prompt_cache_key`, `safety_identifier`, `stream_options`. Accepted with a different meaning, and
+reported as what the server did: `truncation: "auto"` behaves as `"disabled"` (a request over the context limit is an
+error, nothing is trimmed, and the response says `"truncation": "disabled"`), and `parallel_tool_calls: false` is not
+enforced (the model may emit several calls; the response says `"parallel_tool_calls": true`).
 
 **Stateless, by design.** The server stores nothing, so these are refused with a `400` rather than dropped:
 `previous_response_id` and `conversation` (`unsupported_parameter`: resend the history in `input`), `background: true`,
-`item_reference` items, hosted tools (`web_search`, `file_search`, `code_interpreter`, `computer_use`, MCP, …: only
+`item_reference` items, `prompt` (stored prompt templates), `context_management`, `max_tool_calls`, `top_logprobs` above 0
+and `include: [".logprobs"]` (the engine exposes no log-probabilities), hosted tools (`web_search`, `file_search`, `code_interpreter`, `computer_use`, MCP, …: only
 `function` tools exist), a `tool_choice` other than the forms above, `input_file` / `input_audio` parts, an
-`input_image` by `file_id`. Every response says `"store": false`; `GET` and `DELETE /v1/responses/{id}` do not exist.
-An error names the field in `error.param` (`input[2].call_id`, `tools[0]`, `text.format.type`).
+`input_image` by `file_id`, an image or file inside a `function_call_output`. Every response says `"store": false`; `GET` and `DELETE /v1/responses/{id}` do not exist.
+An error names the field in `error.param`, in the Responses request's own terms (`input[2].call_id`, `tools[0]`,
+`text.format.type`, `reasoning.effort`, `max_output_tokens`, `instructions`): an error the chat path raised about
+`messages[n]` is renamed to the `input[i]` that produced it. The message text is the chat route's.
 
 **Non-streaming response.** A `response` object (`object: "response"`, `status`, `output`, `usage`, plus the echoed
 request fields). `output` holds, in order: a `reasoning` item (`content[0].type: "reasoning_text"`) when the model

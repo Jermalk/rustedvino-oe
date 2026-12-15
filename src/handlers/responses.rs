@@ -83,9 +83,9 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
     #[serde(default)]
-    pub top_p: Option<f32>,
+    pub top_p: Option<f64>,
     /// Flat function tools: `{"type":"function","name":…,"parameters":…}`.
     #[serde(default)]
     pub tools: Option<Value>,
@@ -156,8 +156,8 @@ pub struct Echo {
     model: String,
     instructions: Option<String>,
     max_output_tokens: Option<u32>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
     tools: Value,
     tool_choice: Value,
     text: Value,
@@ -178,12 +178,19 @@ impl Echo {
             max_output_tokens: req.max_output_tokens,
             temperature: req.temperature,
             top_p: req.top_p,
-            tools: req
-                .tools
-                .clone()
-                .filter(Value::is_array)
-                .unwrap_or(json!([])),
-            tool_choice: req.tool_choice.clone().unwrap_or(json!("auto")),
+            // Echoed in the Responses (flat) shape even when the client sent chat-shaped ones.
+            tools: Value::Array(
+                req.tools
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .map(|t| t.iter().map(flat_tool).collect())
+                    .unwrap_or_default(),
+            ),
+            tool_choice: req
+                .tool_choice
+                .as_ref()
+                .filter(|c| !c.is_null())
+                .map_or(json!("auto"), flat_tool_choice),
             text: req
                 .text
                 .clone()
@@ -235,6 +242,30 @@ impl Echo {
     }
 }
 
+/// A tool in the Responses (flat) shape: a chat-shaped `{"type":"function","function":{…}}` is
+/// flattened, a flat one is returned as it came.
+fn flat_tool(tool: &Value) -> Value {
+    let Some(f) = tool.get("function").and_then(Value::as_object) else {
+        return tool.clone();
+    };
+    let mut flat = Map::new();
+    flat.insert("type".into(), json!("function"));
+    for key in ["name", "description", "parameters", "strict"] {
+        if let Some(v) = f.get(key) {
+            flat.insert(key.to_owned(), v.clone());
+        }
+    }
+    Value::Object(flat)
+}
+
+/// `tool_choice` in the Responses shape (`{"type":"function","name":…}`).
+fn flat_tool_choice(choice: &Value) -> Value {
+    match choice.get("function").and_then(|f| f.get("name")) {
+        Some(name) => json!({"type": "function", "name": name}),
+        None => choice.clone(),
+    }
+}
+
 /// Process-unique ids for one response and its items.
 #[derive(Debug, Clone)]
 pub struct Ids {
@@ -262,36 +293,28 @@ impl Ids {
 // ── Request translation ──────────────────────────────────────────────────────
 
 /// Rewrite a Responses request into a `/v1/chat/completions` body. Pure: no I/O, no state.
+#[cfg(test)]
 pub fn to_chat_request(req: &ResponsesRequest, stream: bool) -> Result<Value, AdapterError> {
-    if req
-        .previous_response_id
-        .as_ref()
-        .is_some_and(|v| !v.is_null())
-    {
-        return Err(AdapterError::unsupported(
-            "previous_response_id",
-            "this server is stateless and stores no responses; resend the conversation in `input`",
-        ));
-    }
-    if req.conversation.as_ref().is_some_and(|v| !v.is_null()) {
-        return Err(AdapterError::unsupported(
-            "conversation",
-            "this server is stateless and has no stored conversations; resend them in `input`",
-        ));
-    }
-    if req.background == Some(true) {
-        return Err(AdapterError::unsupported(
-            "background",
-            "background responses need stored state; run the request in the foreground",
-        ));
-    }
+    translate(req, stream).map(|(body, _)| body)
+}
+
+/// [`to_chat_request`] plus, for each chat message, the `input` item it came from (`None` for
+/// `instructions` or a merged system prompt) so an error naming `messages[n]` can be pointed
+/// back at the client's own `input[i]` ([`map_param`]).
+pub fn translate(
+    req: &ResponsesRequest,
+    stream: bool,
+) -> Result<(Value, Vec<Option<usize>>), AdapterError> {
+    refuse_unsupported(req)?;
 
     let mut messages = Vec::new();
+    let mut origins: Vec<Option<usize>> = Vec::new();
     match &req.instructions {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) => {
             if !s.is_empty() {
                 messages.push(json!({"role": "system", "content": s}));
+                origins.push(None);
             }
         }
         Some(_) => {
@@ -305,8 +328,13 @@ pub fn to_chat_request(req: &ResponsesRequest, stream: bool) -> Result<Value, Ad
         None | Some(Value::Null) => {
             return Err(AdapterError::invalid("input", "`input` is required"));
         }
-        Some(input) => messages.extend(input_to_messages(input)?),
+        Some(input) => {
+            let (msgs, from) = input_to_messages(input)?;
+            messages.extend(msgs);
+            origins.extend(from.into_iter().map(Some));
+        }
     }
+    merge_leading_system(&mut messages, &mut origins);
     if messages.is_empty() {
         return Err(AdapterError::invalid("input", "`input` must not be empty"));
     }
@@ -330,6 +358,7 @@ pub fn to_chat_request(req: &ResponsesRequest, stream: bool) -> Result<Value, Ad
     }
     for key in PASSTHROUGH {
         if let Some(v) = req.rest.get(*key).filter(|v| !v.is_null()) {
+            check_passthrough(key, v)?;
             chat.insert((*key).to_owned(), v.clone());
         }
     }
@@ -346,14 +375,159 @@ pub fn to_chat_request(req: &ResponsesRequest, stream: bool) -> Result<Value, Ad
     if let Some(effort) = convert_reasoning(req.reasoning.as_ref())? {
         chat.insert("reasoning_effort".into(), effort);
     }
-    Ok(Value::Object(chat))
+    Ok((Value::Object(chat), origins))
+}
+
+/// Parameters the server cannot honour, refused (400) rather than dropped.
+fn refuse_unsupported(req: &ResponsesRequest) -> Result<(), AdapterError> {
+    let set = |key: &str| req.rest.get(key).is_some_and(|v| !v.is_null());
+    if req
+        .previous_response_id
+        .as_ref()
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(AdapterError::unsupported(
+            "previous_response_id",
+            "this server is stateless and stores no responses; resend the conversation in `input`",
+        ));
+    }
+    if req.conversation.as_ref().is_some_and(|v| !v.is_null()) {
+        return Err(AdapterError::unsupported(
+            "conversation",
+            "this server is stateless and has no stored conversations; resend them in `input`",
+        ));
+    }
+    if req.background == Some(true) {
+        return Err(AdapterError::unsupported(
+            "background",
+            "background responses need stored state; run the request in the foreground",
+        ));
+    }
+    if set("prompt") {
+        return Err(AdapterError::unsupported(
+            "prompt",
+            "stored prompt templates need server-side storage; send the text in `input` or `instructions`",
+        ));
+    }
+    if set("context_management") {
+        return Err(AdapterError::unsupported(
+            "context_management",
+            "the server does not manage or compact context; trim `input` yourself",
+        ));
+    }
+    if set("max_tool_calls") {
+        return Err(AdapterError::unsupported(
+            "max_tool_calls",
+            "the server does not cap the number of tool calls in a response",
+        ));
+    }
+    if req
+        .rest
+        .get("top_logprobs")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+    {
+        return Err(AdapterError::unsupported(
+            "top_logprobs",
+            "the inference engine does not expose token log-probabilities",
+        ));
+    }
+    if req
+        .rest
+        .get("include")
+        .and_then(Value::as_array)
+        .is_some_and(|i| {
+            i.iter()
+                .any(|v| v.as_str().is_some_and(|s| s.contains("logprobs")))
+        })
+    {
+        return Err(AdapterError::unsupported(
+            "include",
+            "the inference engine does not expose token log-probabilities",
+        ));
+    }
+    if req.max_output_tokens == Some(0) {
+        return Err(AdapterError::invalid(
+            "max_output_tokens",
+            "`max_output_tokens` must be at least 1",
+        ));
+    }
+    Ok(())
+}
+
+/// A [`PASSTHROUGH`] value of the wrong type is a 400 naming it (the chat body parse would only
+/// say "a field has the wrong type"). The thinking budgets are validated, with named errors, by
+/// the chat path itself.
+fn check_passthrough(key: &str, v: &Value) -> Result<(), AdapterError> {
+    let ok = match key {
+        "seed" | "top_k" => v.is_u64(),
+        "repetition_penalty" | "presence_penalty" | "frequency_penalty" => v.is_number(),
+        "stop" => v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+        "enable_thinking" => v.is_boolean(),
+        "chat_template_kwargs" => v.is_object(),
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(AdapterError::invalid(
+            key,
+            format!("`{key}` has the wrong type"),
+        ))
+    }
+}
+
+/// `instructions` plus a leading `developer`/`system` input item (Codex sends both) must reach
+/// the chat template as ONE leading system message: strict templates (Bielik, Qwen3.5/3.6)
+/// refuse a second or non-leading one, and on the chat route that only happens if the client
+/// itself sends two. A single leading message is left as the client wrote it.
+fn merge_leading_system(messages: &mut Vec<Value>, origins: &mut Vec<Option<usize>>) {
+    let run = messages
+        .iter()
+        .take_while(|m| {
+            matches!(m["role"].as_str(), Some("system" | "developer")) && m["content"].is_string()
+        })
+        .count();
+    if run < 2 {
+        return;
+    }
+    let joined = messages[..run]
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    messages.splice(..run, [json!({"role": "system", "content": joined})]);
+    origins.splice(..run, [None]);
+}
+
+/// Point a chat-path error `param` back at the field of the *Responses* request: `messages[n]`
+/// becomes `input[i]` (or `instructions`), and the renamed scalars get their Responses names.
+pub fn map_param(param: &str, origins: &[Option<usize>]) -> String {
+    if let Some(rest) = param.strip_prefix("messages[")
+        && let Some((n, tail)) = rest.split_once(']')
+        && let Ok(n) = n.parse::<usize>()
+        && let Some(origin) = origins.get(n)
+    {
+        return match origin {
+            Some(i) => format!("input[{i}]{tail}"),
+            None => "instructions".to_owned(),
+        };
+    }
+    match param {
+        "reasoning_effort" => "reasoning.effort",
+        "max_tokens" | "max_completion_tokens" => "max_output_tokens",
+        "response_format" => "text.format",
+        other => return other.to_owned(),
+    }
+    .to_owned()
 }
 
 /// `input`: a string, or an array of items (messages, function calls and their outputs,
 /// reasoning items we drop).
-fn input_to_messages(input: &Value) -> Result<Vec<Value>, AdapterError> {
+fn input_to_messages(input: &Value) -> Result<(Vec<Value>, Vec<usize>), AdapterError> {
     let items = match input {
-        Value::String(s) => return Ok(vec![json!({"role": "user", "content": s})]),
+        Value::String(s) => return Ok((vec![json!({"role": "user", "content": s})], vec![0])),
         Value::Array(items) => items,
         _ => {
             return Err(AdapterError::invalid(
@@ -363,6 +537,8 @@ fn input_to_messages(input: &Value) -> Result<Vec<Value>, AdapterError> {
         }
     };
     let mut out: Vec<Value> = Vec::new();
+    // `from[k]` is the `input` index message `k` came from (the first, when calls fold in).
+    let mut from: Vec<usize> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let at = format!("input[{i}]");
         let Some(obj) = item.as_object() else {
@@ -400,7 +576,7 @@ fn input_to_messages(input: &Value) -> Result<Vec<Value>, AdapterError> {
             Some("function_call_output") => out.push(json!({
                 "role": "tool",
                 "tool_call_id": required_str(obj, "call_id", &at)?,
-                "content": output_text(obj.get("output")),
+                "content": output_text(obj.get("output"), &at)?,
             })),
             // Prior reasoning is not fed back: chat templates have no slot for it.
             Some("reasoning") => {}
@@ -418,8 +594,12 @@ fn input_to_messages(input: &Value) -> Result<Vec<Value>, AdapterError> {
                 ));
             }
         }
+        // Every message this item added (none, for a dropped reasoning item) came from it.
+        while from.len() < out.len() {
+            from.push(i);
+        }
     }
-    Ok(out)
+    Ok((out, from))
 }
 
 fn required_str<'a>(
@@ -444,17 +624,29 @@ fn arguments_string(v: Option<&Value>) -> String {
     }
 }
 
-/// A `function_call_output.output`: a string, or a list of text parts.
-fn output_text(v: Option<&Value>) -> String {
-    match v {
+/// A `function_call_output.output`: a string, or a list of text parts. A part that is not text
+/// (an image, a file) cannot reach a text-only `tool` message: refused, not dropped.
+fn output_text(v: Option<&Value>, at: &str) -> Result<String, AdapterError> {
+    Ok(match v {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<String>(),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            for (j, part) in parts.iter().enumerate() {
+                match part.get("text").and_then(Value::as_str) {
+                    Some(t) => text.push_str(t),
+                    None => {
+                        return Err(AdapterError::unsupported(
+                            &format!("{at}.output[{j}]"),
+                            "only text is supported in a function_call_output",
+                        ));
+                    }
+                }
+            }
+            text
+        }
         Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
-    }
+    })
 }
 
 /// One `message` item (or a bare `{role, content}`) → one chat message.
@@ -839,17 +1031,19 @@ impl StreamTranslator {
         self.items.len() - 1
     }
 
-    /// Close the open reasoning/message item (calls stay open until the end).
-    fn close_text(&mut self, out: &mut Vec<Value>) {
-        let Some(pos) = self
-            .open
-            .iter()
-            .position(|o| matches!(o, Open::Reasoning { .. } | Open::Message { .. }))
-        else {
-            return;
-        };
-        let item = self.open.remove(pos);
-        self.close(item, out);
+    /// Close every open item, in `output_index` order, so `output_item.done` events are
+    /// monotonic. A new item only ever opens after this, except a function call after another
+    /// call (the chat stream may interleave fragments of parallel calls).
+    fn close_all(&mut self, out: &mut Vec<Value>) {
+        let mut open = std::mem::take(&mut self.open);
+        open.sort_by_key(|o| match o {
+            Open::Reasoning { index, .. }
+            | Open::Message { index, .. }
+            | Open::Call { index, .. } => *index,
+        });
+        for item in open {
+            self.close(item, out);
+        }
     }
 
     fn close(&mut self, item: Open, out: &mut Vec<Value>) {
@@ -952,7 +1146,7 @@ impl StreamTranslator {
             }
         };
         if !self.open.iter().any(is_wanted) {
-            self.close_text(out);
+            self.close_all(out);
             if reasoning {
                 self.open_reasoning(out);
             } else {
@@ -994,7 +1188,10 @@ impl StreamTranslator {
             .iter()
             .any(|o| matches!(o, Open::Call { chat_index: c, .. } if *c == chat_index));
         if !known {
-            self.close_text(out);
+            // A call opening after text closes the text; after other calls, those stay open.
+            if self.open.iter().any(|o| !matches!(o, Open::Call { .. })) {
+                self.close_all(out);
+            }
             let index = self.next_index();
             let id = self.ids.item("fc", index);
             let call_id = call["id"].as_str().unwrap_or_default().to_owned();
@@ -1105,23 +1302,11 @@ impl StreamTranslator {
     /// Close everything and emit the terminal event.
     fn complete(&mut self, out: &mut Vec<Value>) {
         self.finished = true;
-        // Close in output-index order so `output_item.done` events are monotonic.
-        let mut open = std::mem::take(&mut self.open);
-        open.sort_by_key(|o| match o {
-            Open::Reasoning { index, .. }
-            | Open::Message { index, .. }
-            | Open::Call { index, .. } => *index,
-        });
-        for item in open {
-            self.close(item, out);
-        }
+        self.close_all(out);
         if self.items.is_empty() && self.error.is_none() {
             // A model that said nothing still answers with one (empty) message.
             self.open_message(out);
-            let open = std::mem::take(&mut self.open);
-            for item in open {
-                self.close(item, out);
-            }
+            self.close_all(out);
         }
         let output: Vec<Value> = self.items.iter().flatten().cloned().collect();
         if let Some((code, message, kind)) = self.error.clone() {
@@ -1206,6 +1391,72 @@ struct Pump {
     out: VecDeque<Event>,
 }
 
+/// The chat stream `upstream` as the Responses event stream: `response.created` first, the
+/// translated events as frames arrive, keep-alive comments passed through, and — whatever the
+/// upstream does, including ending early — exactly one terminal event.
+fn translate_stream(upstream: Body, mut tr: StreamTranslator) -> Response {
+    let out: VecDeque<Event> = tr.start().iter().map(to_sse).collect();
+    let pump = Pump {
+        upstream: upstream.into_data_stream(),
+        buf: Vec::new(),
+        tr,
+        out,
+    };
+    let events = futures_util::stream::unfold(pump, |mut p| async move {
+        loop {
+            if let Some(ev) = p.out.pop_front() {
+                return Some((Ok::<Event, Infallible>(ev), p));
+            }
+            if p.tr.finished() {
+                return None;
+            }
+            if let Some(Ok(bytes)) = p.upstream.next().await {
+                p.buf.extend_from_slice(&bytes);
+                for frame in drain_frames(&mut p.buf) {
+                    match frame {
+                        Frame::Comment => {
+                            p.out.push_back(Event::default().comment(""));
+                        }
+                        Frame::Data(d) => p.out.extend(p.tr.on_data(&d).iter().map(to_sse)),
+                    }
+                }
+            } else {
+                // Error or end of body before `[DONE]`.
+                let evs = p.tr.on_upstream_end();
+                p.out.extend(evs.iter().map(to_sse));
+            }
+        }
+    });
+    Sse::new(events).into_response()
+}
+
+/// A refusal from the chat path, passed through with its status and headers (`Retry-After`, …),
+/// but with `error.param` renamed to the field of *this* request ([`map_param`]).
+async fn rewrite_error(upstream: Response, origins: &[Option<usize>]) -> Response {
+    let (mut parts, body) = upstream.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1024 * 1024).await else {
+        return openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error: the error response could not be read",
+            "server_error",
+            Some("response_translation_failed"),
+        );
+    };
+    let rewritten = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|mut v| {
+            let param = v["error"]["param"].as_str()?.to_owned();
+            v["error"]["param"] = Value::String(map_param(&param, origins));
+            serde_json::to_vec(&v).ok()
+        });
+    // The length changed: let hyper recompute it.
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(
+        parts,
+        Body::from(rewritten.unwrap_or_else(|| bytes.to_vec())),
+    )
+}
+
 // ── Handler ──────────────────────────────────────────────────────────────────
 
 /// `POST /v1/responses`.
@@ -1214,8 +1465,8 @@ pub async fn responses(
     JsonBody(req): JsonBody<ResponsesRequest>,
 ) -> Response {
     let stream = req.stream.unwrap_or(false);
-    let chat_body = match to_chat_request(&req, stream) {
-        Ok(b) => b,
+    let (chat_body, origins) = match translate(&req, stream) {
+        Ok(t) => t,
         Err(e) => return e.into_http(),
     };
     let chat_req: ChatRequest = match serde_json::from_value(chat_body) {
@@ -1231,60 +1482,40 @@ pub async fn responses(
         }
     };
     let echo = Echo::from_request(&req);
+    // Large inline images are in `chat_req` now; do not hold a second copy for the whole
+    // generation.
+    drop(req);
     let ids = Ids::new();
 
     let upstream = chat_completions(State(state), JsonBody(chat_req)).await;
+    // A refusal (4xx/5xx) is the chat route's own envelope: same shape on this route.
+    if !upstream.status().is_success() {
+        return rewrite_error(upstream, &origins).await;
+    }
     let is_sse = upstream
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("text/event-stream"));
-    // A refusal (4xx/5xx) is the chat route's own envelope: same shape on this route.
-    if !upstream.status().is_success() || is_sse != stream {
-        return upstream;
+    if is_sse != stream {
+        // Not the shape this request asked for: do not guess at translating it.
+        tracing::error!(
+            stream,
+            is_sse,
+            "responses: chat path answered in an unexpected shape"
+        );
+        return openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error: the completion could not be translated",
+            "server_error",
+            Some("response_translation_failed"),
+        );
     }
 
     if !stream {
         return buffered(upstream.into_body(), &echo, &ids).await;
     }
-
-    let mut tr = StreamTranslator::new(echo, ids);
-    let out: VecDeque<Event> = tr.start().iter().map(to_sse).collect();
-    let pump = Pump {
-        upstream: upstream.into_body().into_data_stream(),
-        buf: Vec::new(),
-        tr,
-        out,
-    };
-    let events = futures_util::stream::unfold(pump, |mut p| async move {
-        loop {
-            if let Some(ev) = p.out.pop_front() {
-                return Some((Ok::<Event, Infallible>(ev), p));
-            }
-            if p.tr.finished() {
-                return None;
-            }
-            #[allow(clippy::single_match_else)]
-            match p.upstream.next().await {
-                Some(Ok(bytes)) => {
-                    p.buf.extend_from_slice(&bytes);
-                    for frame in drain_frames(&mut p.buf) {
-                        match frame {
-                            Frame::Comment => {
-                                p.out.push_back(Event::default().comment("keep-alive"));
-                            }
-                            Frame::Data(d) => p.out.extend(p.tr.on_data(&d).iter().map(to_sse)),
-                        }
-                    }
-                }
-                Some(Err(_)) | None => {
-                    let evs = p.tr.on_upstream_end();
-                    p.out.extend(evs.iter().map(to_sse));
-                }
-            }
-        }
-    });
-    Sse::new(events).into_response()
+    translate_stream(upstream.into_body(), StreamTranslator::new(echo, ids))
 }
 
 /// The non-streaming tail: read the `chat.completion`, answer with the `response`.
@@ -1883,5 +2114,293 @@ mod tests {
             ]
         );
         assert!(buf.is_empty());
+    }
+
+    // ── review round 1 ──
+
+    fn render_bielik(messages: &[Value]) -> anyhow::Result<String> {
+        crate::prompt_builder::build_prompt_for_model(
+            "m",
+            messages,
+            None,
+            crate::model_manager::template::BIELIK_V30_TEMPLATE,
+            "<|im_end|>",
+            "<s>",
+            &crate::prompt_builder::TemplateKwargs::from_enable_thinking(None),
+        )
+    }
+
+    #[test]
+    fn instructions_and_a_developer_item_become_one_system_message() {
+        // Codex sends both. Two system messages are refused by strict templates (Bielik).
+        let c = chat_of(json!({"model": "m", "instructions": "You are Codex.",
+            "input": [{"type": "message", "role": "developer", "content": "Be terse."},
+                      {"role": "user", "content": "hi"}]}));
+        let m = c["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert_eq!(
+            m[0],
+            json!({"role": "system", "content": "You are Codex.\n\nBe terse."})
+        );
+        assert!(
+            render_bielik(m).is_ok(),
+            "the merged prompt renders with the Bielik template"
+        );
+        // ...whereas the unmerged shape is what the template refuses (the failure this guards).
+        let two = [
+            json!({"role": "system", "content": "a"}),
+            json!({"role": "developer", "content": "b"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        assert!(
+            render_bielik(&two).is_err(),
+            "premise: strict templates refuse two"
+        );
+    }
+
+    #[test]
+    fn a_single_leading_developer_message_is_left_alone() {
+        let c = chat_of(json!({"model": "m", "input": [
+            {"role": "developer", "content": "rules"}, {"role": "user", "content": "hi"}]}));
+        assert_eq!(
+            c["messages"][0],
+            json!({"role": "developer", "content": "rules"})
+        );
+    }
+
+    #[test]
+    fn error_params_point_at_the_clients_own_fields() {
+        let r = req(json!({"model": "m", "instructions": "sys", "input": [
+            {"role": "user", "content": "a"},
+            {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"},
+            {"role": "wizard", "content": "b"}]}));
+        let (_, origins) = super::translate(&r, false).unwrap();
+        // instructions, input[0], the call (folded into a new assistant turn, input[1]), input[2]
+        assert_eq!(origins, [None, Some(0), Some(1), Some(2)]);
+        assert_eq!(map_param("messages[3].role", &origins), "input[2].role");
+        assert_eq!(map_param("messages[0].content", &origins), "instructions");
+        assert_eq!(map_param("messages[9].role", &origins), "messages[9].role");
+        assert_eq!(map_param("reasoning_effort", &origins), "reasoning.effort");
+        assert_eq!(map_param("max_tokens", &origins), "max_output_tokens");
+        assert_eq!(map_param("response_format", &origins), "text.format");
+        assert_eq!(map_param("tools", &origins), "tools");
+    }
+
+    #[test]
+    fn a_merged_system_prompt_maps_back_to_instructions() {
+        let r = req(json!({"model": "m", "instructions": "a", "input": [
+            {"role": "developer", "content": "b"}, {"role": "user", "content": "c"}]}));
+        let (_, origins) = super::translate(&r, false).unwrap();
+        assert_eq!(origins, [None, Some(1)]);
+    }
+
+    #[test]
+    fn unsupported_extras_are_refused_not_dropped() {
+        for (field, value) in [
+            ("prompt", json!({"id": "pmpt_1", "variables": {"x": "y"}})),
+            ("context_management", json!([{"type": "compaction"}])),
+            ("max_tool_calls", json!(3)),
+            ("top_logprobs", json!(2)),
+            ("include", json!(["message.output_text.logprobs"])),
+        ] {
+            let mut body = json!({"model": "m", "input": "hi"});
+            body[field] = value;
+            let e = err_of(body);
+            assert_eq!(e.code, "unsupported_parameter", "{field}");
+            assert_eq!(e.param.as_deref(), Some(field));
+        }
+        // the harmless forms still pass
+        chat_of(
+            json!({"model": "m", "input": "hi", "top_logprobs": 0, "prompt": null,
+            "include": ["reasoning.encrypted_content"], "truncation": "auto"}),
+        );
+        let e = err_of(json!({"model": "m", "input": "hi", "max_output_tokens": 0}));
+        assert_eq!(e.param.as_deref(), Some("max_output_tokens"));
+    }
+
+    #[test]
+    fn a_passthrough_of_the_wrong_type_names_the_field() {
+        for (field, value) in [
+            ("seed", json!("abc")),
+            ("top_k", json!(-1)),
+            ("stop", json!(5)),
+            ("repetition_penalty", json!("x")),
+            ("enable_thinking", json!("yes")),
+            ("chat_template_kwargs", json!([1])),
+        ] {
+            let mut body = json!({"model": "m", "input": "hi"});
+            body[field] = value;
+            assert_eq!(err_of(body).param.as_deref(), Some(field), "{field}");
+        }
+        chat_of(json!({"model": "m", "input": "hi", "stop": ["a", "b"], "seed": 1, "top_k": 3}));
+    }
+
+    #[test]
+    fn images_in_a_tool_output_are_refused() {
+        let e = err_of(json!({"model": "m", "input": [
+            {"type": "function_call_output", "call_id": "c",
+             "output": [{"type": "input_text", "text": "ok"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA"}]}]}));
+        assert_eq!(e.code, "unsupported_parameter");
+        assert_eq!(e.param.as_deref(), Some("input[0].output[1]"));
+    }
+
+    #[test]
+    fn the_request_echo_is_in_the_responses_shape_and_exact() {
+        let e = Echo::from_request(&req(json!({"model": "m", "input": "hi",
+            "temperature": 0.7, "top_p": 0.9, "metadata": {"k": "v"}, "user": "u1",
+            "tools": [{"type": "function", "function": {"name": "wx", "parameters": {"type": "object"}}}],
+            "tool_choice": {"type": "function", "function": {"name": "wx"}}})));
+        let r = e.response(&Ids::new(), "completed", &[], None);
+        assert_eq!(r["temperature"], 0.7);
+        assert_eq!(r["top_p"], 0.9);
+        assert_eq!(r["metadata"], json!({"k": "v"}));
+        assert_eq!(r["user"], "u1");
+        assert_eq!(
+            r["tools"][0],
+            json!({"type": "function", "name": "wx", "parameters": {"type": "object"}})
+        );
+        assert_eq!(r["tool_choice"], json!({"type": "function", "name": "wx"}));
+    }
+
+    #[test]
+    fn done_events_stay_in_output_index_order_when_items_interleave() {
+        let evs = translate(&[
+            &chunk(json!({"content": "a"}), Value::Null),
+            &chunk(
+                json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "f", "arguments": "{}"}}]}),
+                Value::Null,
+            ),
+            &chunk(json!({"reasoning_content": "r"}), Value::Null),
+            &chunk(json!({"content": "b"}), Value::Null),
+            "[DONE]",
+        ]);
+        let done: Vec<u64> = evs
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| e["output_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(done, [0, 1, 2, 3]);
+        let out = evs.last().unwrap()["response"]["output"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let kinds: Vec<_> = out.iter().map(|i| i["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["message", "function_call", "reasoning", "message"]);
+    }
+
+    #[test]
+    fn error_codes_map_into_the_sdk_set() {
+        assert_eq!(
+            response_error_code("template_rejected", "invalid_request_error"),
+            "invalid_prompt"
+        );
+        assert_eq!(
+            response_error_code("pool_exhausted", "server_error"),
+            "rate_limit_exceeded"
+        );
+        assert_eq!(
+            response_error_code("anything", "server_error"),
+            "server_error"
+        );
+    }
+
+    // ── the real pump, on canned upstream bodies ──
+
+    async fn pump(chunks: Vec<Result<&'static str, std::io::Error>>) -> Vec<(String, Value)> {
+        use http_body_util::BodyExt as _;
+        let body = Body::from_stream(futures_util::stream::iter(
+            chunks.into_iter().map(|c| c.map(axum::body::Bytes::from)),
+        ));
+        let resp = translate_stream(body, StreamTranslator::new(echo(), Ids::new()));
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec())
+            .unwrap()
+            .split("\n\n")
+            .filter(|f| !f.is_empty())
+            .map(|f| {
+                let name = f
+                    .lines()
+                    .find_map(|l| l.strip_prefix("event: "))
+                    .unwrap_or("");
+                let data = f
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .map_or(Value::Null, |d| serde_json::from_str(d).unwrap());
+                (name.to_owned(), data)
+            })
+            .collect()
+    }
+
+    const HELLO: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n";
+
+    #[tokio::test]
+    async fn the_pump_always_ends_with_one_terminal_event() {
+        // upstream body just ends (no [DONE]): the response fails, it does not hang or stop silent
+        let evs = pump(vec![Ok(HELLO)]).await;
+        let last = evs.last().unwrap();
+        assert_eq!(last.0, "response.failed");
+        assert_eq!(last.1["response"]["error"]["code"], "server_error");
+        // a transport error mid-body is the same
+        let evs = pump(vec![Ok(HELLO), Err(std::io::Error::other("reset"))]).await;
+        assert_eq!(evs.last().unwrap().0, "response.failed");
+        // a clean run: exactly one terminal, last
+        let evs = pump(vec![Ok(HELLO), Ok("data: [DONE]\n\ndata: [DONE]\n\n")]).await;
+        let terminals = evs
+            .iter()
+            .filter(|(n, _)| {
+                matches!(
+                    n.as_str(),
+                    "response.completed" | "response.failed" | "response.incomplete"
+                )
+            })
+            .count();
+        assert_eq!(terminals, 1);
+        assert_eq!(evs.last().unwrap().0, "response.completed");
+    }
+
+    #[tokio::test]
+    async fn the_pump_passes_keep_alives_and_reassembles_split_frames() {
+        let evs = pump(vec![
+            Ok(": keep-alive\n\n"),
+            Ok(&HELLO[..20]),
+            Ok(&HELLO[20..]),
+            Ok("data: [DONE]\n\n"),
+        ])
+        .await;
+        // the comment frame has no `event:`/`data:` and is not a Responses event
+        assert!(
+            evs.iter().any(|(n, d)| n.is_empty() && d.is_null()),
+            "keep-alive lost: {evs:?}"
+        );
+        let text: String = evs
+            .iter()
+            .filter(|(n, _)| n == "response.output_text.delta")
+            .map(|(_, d)| d["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, "Hi");
+    }
+
+    #[tokio::test]
+    async fn a_chat_error_keeps_status_and_headers_and_renames_param() {
+        let upstream = (
+            StatusCode::BAD_REQUEST,
+            [(header::RETRY_AFTER, "5")],
+            Json(
+                json!({"error": {"message": "m", "type": "invalid_request_error",
+                "param": "messages[1].role", "code": "invalid_role"}}),
+            ),
+        )
+            .into_response();
+        let resp = rewrite_error(upstream, &[None, Some(4)]).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "5");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["param"], "input[4].role");
+        assert_eq!(v["error"]["code"], "invalid_role");
+        assert_eq!(v["error"]["message"], "m");
     }
 }

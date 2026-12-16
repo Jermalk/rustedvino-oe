@@ -1541,6 +1541,30 @@ impl ToolChoice {
     }
 }
 
+/// The grammar that enforces a forcing `tool_choice` (`crate::tool_grammar`), or `None`: the
+/// switch is off (`tool_call_grammar: false`), the choice does not force a call, a
+/// `response_format` schema holds the one structured-output slot (that combination is already a
+/// 400 for a forcing choice, so this is belt and braces), or the model's tool dialect has no
+/// grammar. Text (CB) and vision paths only: the NPU `LLMPipeline` path keeps steering only.
+fn forced_call_grammar(
+    enabled: bool,
+    choice: &ToolChoice,
+    tools: Option<&[serde_json::Value]>,
+    family: ModelFamily,
+    reasoning: crate::prompt_builder::ReasoningSplit,
+    has_json_schema: bool,
+) -> Option<String> {
+    if !enabled || has_json_schema {
+        return None;
+    }
+    let only = match choice {
+        ToolChoice::Required => None,
+        ToolChoice::Named(name) => Some(name.as_str()),
+        ToolChoice::Auto | ToolChoice::None => return None,
+    };
+    crate::tool_grammar::forced_tool_call_grammar(family, tools?, only, reasoning)
+}
+
 /// Iterate the `function.name` of each supplied tool (skipping any malformed
 /// entry). Used to validate a named `tool_choice` against the request's `tools`.
 fn tool_names(tools: Option<&[serde_json::Value]>) -> impl Iterator<Item = &str> {
@@ -3011,6 +3035,14 @@ async fn chat_completions_run(
                     ctx.reasoning_parser,
                     vlm_starts_thinking,
                 );
+                vlm_gen_params.structural_tag = forced_call_grammar(
+                    mm.tool_call_grammar(),
+                    &tool_choice,
+                    req.tools.as_deref(),
+                    ctx.family,
+                    vlm_gen_params.reasoning,
+                    vlm_gen_params.json_schema.is_some(),
+                );
                 vlm_gen_params.keep_specials = keep_specials_decode(&ctx, tools_active);
                 // r092-rcB D1: the stops the engine gets, cut character-exact on the reply.
                 let vlm_stops = vlm_gen_params.stop.clone();
@@ -3467,6 +3499,14 @@ async fn chat_completions_run(
         // filter uses (`ContentFilter::for_request`).
         gen_params.reasoning =
             crate::prompt_builder::ReasoningSplit::new(ctx.reasoning_parser, starts_in_thinking);
+        gen_params.structural_tag = forced_call_grammar(
+            mm.tool_call_grammar(),
+            &tool_choice,
+            req.tools.as_deref(),
+            ctx.family,
+            gen_params.reasoning,
+            gen_params.json_schema.is_some(),
+        );
         gen_params.keep_specials = keep_specials_decode(&ctx, tools_active);
         stops.clone_from(&gen_params.stop);
         effective_temperature = gen_params.temperature;
@@ -5919,6 +5959,63 @@ mod tests {
             .collect()
     }
 
+    /// The forced-tool-call grammar is attached only for a forcing choice, with the switch on
+    /// and no `response_format` schema; a named choice narrows it to that one tool.
+    #[test]
+    fn forced_call_grammar_gates() {
+        let tools = vec![
+            serde_json::json!({"type": "function", "function": {"name": "a"}}),
+            serde_json::json!({"type": "function", "function": {"name": "b"}}),
+        ];
+        let split = crate::prompt_builder::ReasoningSplit::default();
+        let g = |on, choice: &ToolChoice, schema| {
+            forced_call_grammar(
+                on,
+                choice,
+                Some(&tools),
+                ModelFamily::Default,
+                split,
+                schema,
+            )
+        };
+        let required = g(true, &ToolChoice::Required, false).unwrap();
+        assert!(
+            required.contains("\\\"a\\\"") && required.contains("\\\"b\\\""),
+            "{required}"
+        );
+        let named = g(true, &ToolChoice::Named("b".to_owned()), false).unwrap();
+        assert!(
+            !named.contains("\\\"a\\\"") && named.contains("\\\"b\\\""),
+            "{named}"
+        );
+        assert!(g(false, &ToolChoice::Required, false).is_none());
+        assert!(g(true, &ToolChoice::Required, true).is_none());
+        assert!(g(true, &ToolChoice::Auto, false).is_none());
+        assert!(g(true, &ToolChoice::None, false).is_none());
+        assert!(
+            forced_call_grammar(
+                true,
+                &ToolChoice::Required,
+                None,
+                ModelFamily::Default,
+                split,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            forced_call_grammar(
+                true,
+                &ToolChoice::Required,
+                Some(&tools),
+                ModelFamily::Mistral,
+                split,
+                false
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn tool_choice_absent_is_auto() {
         assert_eq!(parse_tool_choice(None, None).unwrap(), ToolChoice::Auto);
@@ -6300,6 +6397,7 @@ mod tests {
             stream_first_token_timeout_secs: 600,
             stream_token_gap_timeout_secs: 120,
             neutralize_special_tokens: true,
+            tool_call_grammar: true,
             bind_addr: "127.0.0.1".to_owned(), // loopback — irrelevant for unit tests
             port: 11_437,
             allow_insecure_public_bind: false,

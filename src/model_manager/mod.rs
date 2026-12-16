@@ -7516,6 +7516,12 @@ impl ModelManager {
         self.config.max_tokens_cap
     }
 
+    /// Whether a forcing `tool_choice` gets a grammar-enforced tool call (`tool_call_grammar`).
+    #[must_use]
+    pub fn tool_call_grammar(&self) -> bool {
+        self.config.tool_call_grammar
+    }
+
     /// Per-request image limits (`max_images_per_request`, `max_image_pixels_per_request`).
     #[must_use]
     pub fn image_limits(&self) -> crate::image_util::ImageLimits {
@@ -17451,6 +17457,7 @@ pub(crate) mod tests {
             stream_first_token_timeout_secs: 600,
             stream_token_gap_timeout_secs: 120,
             neutralize_special_tokens: true,
+            tool_call_grammar: true,
             bind_addr: "127.0.0.1".to_owned(), // loopback — irrelevant for unit tests
             port: 11_437,
             allow_insecure_public_bind: false,

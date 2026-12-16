@@ -44,6 +44,7 @@
   "stream_first_token_timeout_secs": 600,
   "stream_token_gap_timeout_secs": 120,
   "neutralize_special_tokens": true,
+  "tool_call_grammar": true,
   "bind_addr": "127.0.0.1",
   "port": 11437,
   "allow_insecure_public_bind": false,

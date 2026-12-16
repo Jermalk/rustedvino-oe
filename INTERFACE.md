@@ -340,6 +340,20 @@ CPU, 0.9.0):
   Qwen3.5/3.6) refused the trailing one with a `400`. The steer is best effort, as before. Because
   it changes the start of the prompt, a forced turn and the next unforced one each re-prefill the
   whole history (no prefix-cache reuse on those two turns).
+- *(unreleased)* **A forcing `tool_choice` is also grammar-enforced** on text (continuous-batching)
+  and vision models whose tool dialect is `<tool_call>` JSON (Qwen3, Qwen2.5, Hermes-style, Phi,
+  Llama 3, Gemma templates) or Qwen3-Coder XML (`<function=…>`). The engine's structured-output
+  backend (xgrammar) then lets the model produce only a tool call of an offered function — the
+  named one for a named choice — at the start of its reply; a model with a `<think>` reasoning
+  parser may think first, and a prompt that opens `<think>` must close it first. For `<tool_call>`
+  JSON the `arguments` are also held to the tool's `parameters` JSON Schema (a schema of just
+  `{"type": "object"}`, or none, allows any object). For Qwen3-Coder XML only the wrapper and the
+  function name are enforced: parameter values stay free text, so code with newlines and `<` still
+  fits. After the first call the model may add text or more calls (each further call is held to
+  the same grammar). Not enforced, steering only: Mistral, gpt-oss and LFM2 dialects, NPU models,
+  and every model with `tool_call_grammar: false` (CONFIG.md). A tool schema xgrammar cannot
+  compile drops the grammar for that request (server WARN log) and the request runs with steering
+  only, as before; it never fails the request. `tool_choice: "auto"` is never constrained.
 - **A client that disconnects** (closes the stream, or drops a non-streaming request) frees its
   engine slot and KV cache as follows. Text models (continuous batching): since 0.9.2 at the
   start of the next engine step, also during a long prefill that has produced no output yet

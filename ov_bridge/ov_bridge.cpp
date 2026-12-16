@@ -92,6 +92,10 @@
 // thread.
 static thread_local char s_last_error[4096] = {};
 
+// Why the last forced-tool-call grammar on this thread was dropped, or empty
+// (ov_grammar_fallback_reason). Reset by every add/generate entry point that vets.
+static thread_local char s_grammar_fallback[1024] = {};
+
 static void set_error(const char* msg) {
     std::strncpy(s_last_error, msg, sizeof(s_last_error) - 1);
     s_last_error[sizeof(s_last_error) - 1] = '\0';
@@ -306,6 +310,14 @@ const char* ov_last_error(void) {
     return s_last_error;
 }
 
+/// Why the last forced-tool-call grammar vetted on this thread was dropped (the
+/// request then ran with steering only), or an empty string when it was kept or none
+/// was asked for. Read it right after ov_cb_add_request / ov_cb_add_request_ids /
+/// ov_vlm_generate on the same thread; valid until the next such call.
+const char* ov_grammar_fallback_reason(void) {
+    return s_grammar_fallback;
+}
+
 } // extern "C"
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -480,6 +492,10 @@ struct OvGenParams {
                                        // (CB request decode; VLM/NPU TextStreamer); 0 = the
                                        // detokenizer default (skip). APPENDED, size_t so the
                                        // struct has no tail padding to drift in.
+    const char* structural_tag;        // NULL = none; else a complete xgrammar structural
+                                       // tag JSON (forced tool calls, src/tool_grammar.rs).
+                                       // Ignored when json_schema is set. APPENDED; pointer-
+                                       // sized after a size_t, so still no tail padding.
 };
 
 // Apply the G1 structured-output (JSON Schema) constraint to a GenerationConfig
@@ -495,6 +511,42 @@ static void apply_structured_output(ov::genai::GenerationConfig& cfg,
         ov::AnyMap props;
         props.emplace(ov::genai::json_schema(std::string(params->json_schema)));
         cfg.structured_output_config = ov::genai::StructuredOutputConfig(props);
+    } else if (params->structural_tag && params->structural_tag[0] != '\0') {
+        // Forced tool call: the complete {"type": "structural_tag", "format": ...}
+        // JSON goes in as the std::string alternative of StructuralTag, which GenAI
+        // hands to xgrammar verbatim (no wrapper added for this alternative).
+        ov::genai::StructuredOutputConfig soc;
+        soc.structural_tags_config = ov::genai::StructuredOutputConfig::StructuralTag(
+            std::string(params->structural_tag));
+        cfg.structured_output_config = std::move(soc);
+    }
+}
+
+// Compile a forced-tool-call grammar up front (StructuredOutputConfig::validate with
+// the model's tokenizer runs xgrammar's compiler). The sampler would otherwise
+// compile it inside a CB step, where an exception fails every request in the batch.
+// A grammar xgrammar refuses (a tool schema it cannot handle) is dropped and the
+// request runs as before, with the prompt's steering instruction only; the reason is
+// left in s_grammar_fallback for the Rust side to log. A json_schema constraint is
+// not touched: its errors keep surfacing as before.
+static void vet_structural_tag(ov::genai::GenerationConfig& cfg,
+                               const OvGenParams* params,
+                               ov::genai::Tokenizer& tok) {
+    s_grammar_fallback[0] = '\0';
+    if (!cfg.structured_output_config || !params->structural_tag ||
+        (params->json_schema && params->json_schema[0] != '\0')) {
+        return;
+    }
+    try {
+        cfg.structured_output_config->validate(tok);
+    } catch (const std::exception& e) {
+        std::strncpy(s_grammar_fallback, e.what(), sizeof(s_grammar_fallback) - 1);
+        s_grammar_fallback[sizeof(s_grammar_fallback) - 1] = '\0';
+        cfg.structured_output_config.reset();
+    } catch (...) {
+        std::strncpy(s_grammar_fallback, "unknown exception compiling the tool-call grammar",
+                     sizeof(s_grammar_fallback) - 1);
+        cfg.structured_output_config.reset();
     }
 }
 
@@ -880,6 +932,7 @@ int ov_cb_add_request(OvCbHandle         handle,
         // twice. Harmless if this pipeline version does not template strings.
         cfg.apply_chat_template = false;
         build_gen_config(cfg, params);
+        vet_structural_tag(cfg, params, eng->tok);
 
         ov::genai::GenerationHandle h =
             eng->pipe.add_request(request_id, std::string(prompt), cfg);
@@ -920,6 +973,7 @@ int ov_cb_add_request_ids(OvCbHandle         handle,
     try {
         ov::genai::GenerationConfig cfg;  // greedy by default (do_sample = false)
         build_gen_config(cfg, params);
+        vet_structural_tag(cfg, params, eng->tok);
 
         // Owned tensor: the pipeline retains the request beyond this call, so a
         // view over the transient Rust buffer would dangle. Shape {1, count}
@@ -1787,6 +1841,7 @@ int ov_vlm_generate(
     // the shared builder). One builder, identical semantics on both paths.
     ov::genai::GenerationConfig cfg;
     build_gen_config(cfg, params);
+    vet_structural_tag(cfg, params, state->tok);
 
     // ── Build image tensors (zero-copy — Rust keeps pixel buffers alive) ──
     std::vector<ov::Tensor> image_tensors;

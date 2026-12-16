@@ -83,6 +83,41 @@ pub struct GenParams {
     /// every other special token dropped) — only when the engine has it on. `false` (the default,
     /// every request but the chat handler's opt-in) = the detokenizer's own skip decode, as before.
     pub keep_specials: bool,
+    /// Forced tool call: a complete xgrammar structural-tag JSON from
+    /// [`crate::tool_grammar::forced_tool_call_grammar`] (`None` = no tool grammar). Ignored
+    /// by the engine when [`Self::json_schema`] is set. The bridge compiles it before queueing
+    /// and drops it (steering only) when xgrammar refuses it, logging the reason.
+    pub structural_tag: Option<String>,
+}
+
+/// Why the bridge dropped this thread's last forced-tool-call grammar, if it did (the request
+/// then ran with the steering instruction only). Read right after the add/generate call that
+/// vetted it, on the same thread.
+pub(crate) fn grammar_fallback_reason() -> Option<String> {
+    // SAFETY: returns a pointer to a NUL-terminated thread-local buffer (never null); copied
+    // before any further ov_* call on this thread.
+    let reason = unsafe {
+        let ptr = ov_grammar_fallback_reason();
+        if ptr.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    };
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// Log a dropped forced-tool-call grammar for `request_id` (see [`grammar_fallback_reason`]).
+pub(crate) fn log_grammar_fallback(request_id: Option<u64>, params: &GenParams) {
+    if params.structural_tag.is_none() {
+        return;
+    }
+    if let Some(reason) = grammar_fallback_reason() {
+        tracing::warn!(
+            request_id = ?request_id,
+            %reason,
+            "forced tool-call grammar refused by xgrammar; request runs with steering only"
+        );
+    }
 }
 
 /// The sampling seed handed to `OpenVINO`: the client's `seed`, or a fresh
@@ -145,6 +180,9 @@ pub(crate) struct OvGenParamsC {
     /// r092-sp: `1` = decode with special tokens kept (`skip_special_tokens(false)`), `0` = the
     /// detokenizer default. APPENDED — never insert mid-struct.
     keep_special_tokens: usize,
+    /// Forced-tool-call structural tag (complete xgrammar JSON), or NULL. APPENDED — never insert
+    /// mid-struct.
+    structural_tag: *const std::ffi::c_char,
 }
 
 // ── Raw C declarations ────────────────────────────────────────────────────────
@@ -218,6 +256,8 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 
     fn ov_cb_drop_request(handle: *mut c_void, request_id: u64);
+
+    fn ov_grammar_fallback_reason() -> *const std::ffi::c_char;
 
     fn ov_cb_set_drop_ids(handle: *mut c_void, ids: *const i64, count: usize) -> std::ffi::c_int;
 
@@ -653,6 +693,7 @@ impl OvCbEngine {
         if ret != 0 {
             bail!("ov_cb_add_request failed: {}", last_error());
         }
+        log_grammar_fallback(Some(request_id), params);
         Ok(())
     }
 
@@ -689,6 +730,7 @@ impl OvCbEngine {
         if ret != 0 {
             bail!("ov_cb_add_request_ids failed: {}", last_error());
         }
+        log_grammar_fallback(Some(request_id), params);
         Ok(())
     }
 
@@ -725,6 +767,15 @@ impl OvCbEngine {
             .as_ref()
             .map_or(std::ptr::null(), |cs| cs.as_ptr());
 
+        // Forced-tool-call grammar: same lifetime rule as the schema above.
+        let tag_cstring: Option<CString> = params
+            .structural_tag
+            .as_deref()
+            .and_then(|s| CString::new(s).ok());
+        let tag_ptr = tag_cstring
+            .as_ref()
+            .map_or(std::ptr::null(), |cs| cs.as_ptr());
+
         let c_params = OvGenParamsC {
             max_new_tokens: params.max_new_tokens,
             temperature: params.temperature.unwrap_or(f32::NAN),
@@ -745,6 +796,7 @@ impl OvCbEngine {
             num_assistant_tokens,
             // r092-sp: the engine has it on AND the request opted in (`GenParams::keep_specials`).
             keep_special_tokens: usize::from(keep_special_tokens && params.keep_specials),
+            structural_tag: tag_ptr,
         };
 
         f(std::ptr::addr_of!(c_params))

@@ -583,6 +583,16 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub neutralize_special_tokens: bool,
 
+    /// Grammar-enforced tool calls (`crate::tool_grammar`): a chat request with a forcing
+    /// `tool_choice` (`"required"` or a named function) on a text or vision model whose tool
+    /// dialect is `<tool_call>` JSON or Qwen3-Coder XML gets an xgrammar structural tag, so the
+    /// engine can only produce a well-formed call of an offered tool (JSON arguments checked
+    /// against the tool's `parameters` schema). A grammar xgrammar cannot compile is dropped for
+    /// that request (WARN log), leaving the steering instruction. Default `true`; `false` =
+    /// steering instruction only, as before. Restart-only.
+    #[serde(default = "default_true")]
+    pub tool_call_grammar: bool,
+
     /// IP address the HTTP server binds to. Default **`127.0.0.1`**
     /// (loopback — secure by default, T4.2). Set `"0.0.0.0"` for LAN/public
     /// exposure; with no `api_keys` in the keys file (admin keys do not count) that
@@ -2973,7 +2983,7 @@ define_globals_not_applied! {
         device_admission_queue_timeout_ms, embedding_device, default_embed_model,
         embedding_pooling, embedding_normalize, max_prompt_array, max_embedding_inputs,
         max_embedding_batch_tokens, max_tokens_cap, stream_first_token_timeout_secs,
-        stream_token_gap_timeout_secs, neutralize_special_tokens, bind_addr, port, allow_insecure_public_bind, ov_cache_dir,
+        stream_token_gap_timeout_secs, neutralize_special_tokens, tool_call_grammar, bind_addr, port, allow_insecure_public_bind, ov_cache_dir,
         ov_cache_max_gb, ov_cache_sweep_interval_secs, ov_cache_layout, kv_precision_pass,
         kv_gate_mode, kv_gate_exact_on_unknown_engine, kv_headroom_mode, kv_transient_factor,
         kv_headroom_margin_gib, kv_headroom_min_tokens, kv_headroom_inflight_tokens, kv_warmup,
@@ -3794,6 +3804,20 @@ mod tests {
         assert_eq!(
             Config::default_template().unwrap()["neutralize_special_tokens"],
             serde_json::json!(true)
+        );
+    }
+
+    /// `tool_call_grammar` is on when absent, and `false` is accepted; a reload that changes it
+    /// reports it as not applied (restart-only).
+    #[test]
+    fn tool_call_grammar_defaults_on_and_is_restart_only() {
+        assert!(minimal("").tool_call_grammar);
+        let off = minimal(r#", "tool_call_grammar": false"#);
+        assert!(!off.tool_call_grammar);
+        assert!(off.validate().is_ok());
+        assert_eq!(
+            globals_not_applied(&minimal(""), &off),
+            ["tool_call_grammar"]
         );
     }
 

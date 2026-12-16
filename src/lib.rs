@@ -58,6 +58,7 @@ pub mod streaming;
 pub mod supervisor;
 pub mod systemone;
 pub mod thinking_budget;
+pub mod tool_grammar;
 pub mod tts_normalize;
 pub mod tts_split;
 pub mod vlm_engine;

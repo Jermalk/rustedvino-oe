@@ -6,6 +6,17 @@ All notable changes to RustedVINO are recorded here. The format follows
 semver claim). Full release notes, with measurements and download instructions, are on each
 [GitHub release](https://github.com/Jermalk/rustedvino-oe/releases).
 
+## [Unreleased]
+
+### Added
+- **Grammar-enforced tool calls.** A forcing `tool_choice` (`"required"` or a named function) on a text or vision model
+  with the `<tool_call>` JSON or Qwen3-Coder XML tool dialect is now enforced by the engine's structured-output backend
+  (xgrammar structural tags) on top of the steering instruction: the reply starts with a call of an offered function
+  (after an optional `<think>` block on thinking models), and `<tool_call>` JSON arguments match the tool's `parameters`
+  schema. Before, a small model could still answer in prose, misspell the function or invent argument keys. New global
+  setting `tool_call_grammar` (default `true`; `false` = steering only). Mistral, gpt-oss, LFM2 and NPU models keep
+  steering only. See INTERFACE.md.
+
 ## [0.9.2] — 2026-12-03
 
 ### Upgrade notes from 0.9.1

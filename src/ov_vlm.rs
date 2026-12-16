@@ -36,6 +36,16 @@ fn vlm_kv_form() -> std::ffi::c_int {
     )
 }
 
+/// `s` as a C string, or `None` when absent or holding a NUL byte (sent as NULL: no constraint).
+fn opt_cstring(s: Option<&str>) -> Option<CString> {
+    s.and_then(|s| CString::new(s).ok())
+}
+
+/// The pointer the bridge reads for an optional C string (NULL when absent).
+fn opt_ptr(s: Option<&CString>) -> *const std::ffi::c_char {
+    s.map_or(ptr::null(), |cs| cs.as_ptr())
+}
+
 // ── OvGenParamsC (private FFI mirror — must match OvGenParams in ov_bridge.cpp) ──
 //
 // Duplicated here (vs. importing from ov_cb) because the CB struct is private
@@ -66,6 +76,9 @@ struct OvGenParamsC {
     /// r092-sp: `1` = keep-specials decode (`TextStreamer` with `skip_special_tokens(false)`).
     /// APPENDED — never insert mid-struct.
     keep_special_tokens: usize,
+    /// Forced-tool-call structural tag (complete xgrammar JSON), or NULL. APPENDED — never insert
+    /// mid-struct.
+    structural_tag: *const std::ffi::c_char,
 }
 
 // ── VLM token callback (same ABI as OvTokenCallback in ov_bridge.cpp) ───────
@@ -346,15 +359,9 @@ impl OvVlmEngine {
             .map(|cs| cs.as_c_str().as_ptr())
             .collect();
 
-        // G1 structured output: keep the schema CString alive on this frame so
-        // its pointer is valid for the whole FFI call. NULL = free-form.
-        let schema_cstring: Option<CString> = params
-            .json_schema
-            .as_deref()
-            .and_then(|s| CString::new(s).ok());
-        let schema_ptr = schema_cstring
-            .as_ref()
-            .map_or(ptr::null(), |cs| cs.as_ptr());
+        // G1 schema + forced-tool-call grammar; the CStrings outlive the FFI call. NULL = none.
+        let schema_cstring = opt_cstring(params.json_schema.as_deref());
+        let tag_cstring = opt_cstring(params.structural_tag.as_deref());
 
         let c_params = OvGenParamsC {
             max_new_tokens: params.max_new_tokens,
@@ -371,10 +378,11 @@ impl OvVlmEngine {
                 stop_ptrs.as_ptr()
             },
             stop_count: stop_ptrs.len(),
-            json_schema: schema_ptr,
+            json_schema: opt_ptr(schema_cstring.as_ref()),
             top_k: params.top_k.unwrap_or(0),
             num_assistant_tokens: 0,
             keep_special_tokens: usize::from(self.keep_specials.is_some() && params.keep_specials),
+            structural_tag: opt_ptr(tag_cstring.as_ref()),
         };
 
         // Image arrays (zero-copy: Rust owns the pixel buffers).
@@ -436,6 +444,7 @@ impl OvVlmEngine {
         if ret != 0 {
             anyhow::bail!("ov_vlm_generate failed: {}", last_error());
         }
+        crate::ov_cb::log_grammar_fallback(None, params);
         if ctx.panicked {
             anyhow::bail!("token callback panicked during VLM generation");
         }

@@ -28,6 +28,7 @@ src/
   realtime_types.rs          — WS message/event types shared by the realtime handler
   thinking_budget.rs         — per-request thinking control: enable_thinking / reasoning_effort / thinking budget and the budget stop
   reasoning_tokens.rs        — reasoning-token attribution for usage.completion_tokens_details.reasoning_tokens
+  tool_grammar.rs            — xgrammar structural tag that enforces a forcing tool_choice (`<tool_call>` JSON / Qwen3-Coder XML)
   stall_watch.rs             — engine liveness watchdog: ends the requests of an engine that stopped making progress (`generation_stalled`)
   handlers/
     mod.rs                   — handler module declarations
